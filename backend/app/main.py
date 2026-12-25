@@ -1,3 +1,4 @@
+from app.api.cart import router as cart_router
 from app.api.restaurant import router as restaurant_router
 
 from fastapi import FastAPI
@@ -22,6 +23,7 @@ app.include_router(profile_router)
 app.include_router(evaluation_router)
 app.include_router(search_router)
 app.include_router(restaurant_router)
+app.include_router(cart_router)
 
 
 @app.get("/")

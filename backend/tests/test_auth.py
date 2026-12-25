@@ -1041,6 +1041,87 @@ def test_eval_token_logout(client):
     )
 
     assert account.status_code == 401
+# Cart integration tests use the official Hyderabad catalogue and rollback fixture.
+@pytest.fixture
+def cart_headers(client):
+    response = create_eval_user(client, sample_evaluation_profile())
+    assert response.status_code == 200
+    return eval_headers(response)
+
+
+def test_cart_lifecycle(client, cart_headers):
+    def request(method, path="", **kwargs):
+        response = client.request(method, "/api/cart" + path, headers=cart_headers, **kwargs)
+        assert response.status_code == 200, response.text
+        return response.json()
+
+    assert request("GET")["items"] == []
+    first = request("POST", "/items", json={"dish_id": "D0226"})
+    assert first["total_amount"] == 272
+    assert not first["over_budget"]
+    second = request("POST", "/items", json={"dish_id": "D0226"})
+    assert len(second["items"]) == 1
+    assert second["total_amount"] == 544
+    assert second["over_budget"] and not second["requires_extra_confirmation"]
+    assert second["version"] == first["version"] + 1
+    large = request("PATCH", "/items/D0226", json={"quantity": 8})
+    assert large["total_amount"] == 2176
+    assert large["requires_extra_confirmation"]
+    assert request("GET") == large
+    mixed = request("POST", "/items", json={"dish_id": "D0228"})
+    assert mixed["total_quantity"] == 9
+    assert len(mixed["items"]) == 2
+    one = request("DELETE", "/items/D0226")
+    assert one["total_quantity"] == 1
+    empty = request("DELETE")
+    assert empty["items"] == [] and empty["total_amount"] == 0
+    again = request("POST", "/items", json={"dish_id": "D0226"})
+    assert again["version"] > empty["version"] > one["version"]
+
+
+def test_cart_isolation(client, cart_headers):
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    path = "/api/cart/items"
+    assert client.post(path, headers=cart_headers, json={"dish_id": "D0226"}).status_code == 200
+    assert client.get("/api/cart", headers=other).json()["items"] == []
+    assert client.delete(path + "/D0226", headers=other).status_code == 404
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+
+
+@pytest.mark.parametrize("dish_id,reason", [
+    ("D0227", "diet"), ("D0826", "allergens"),
+    ("D1278", "closed"), ("D0001", "city"),
+])
+def test_cart_guardrails(client, cart_headers, dish_id, reason):
+    result = client.post("/api/cart/items", headers=cart_headers, json={"dish_id": dish_id})
+    assert result.status_code == 409
+    assert reason in result.json()["detail"]
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+
+
+def test_cart_input_validation(client, cart_headers):
+    path = "/api/cart/items"
+    for fields in ({"quantity": 0}, {"quantity": -1}, {"quantity": True},
+                   {"quantity": 101}, {"unit_price": 1}, {"user_id": str(uuid4())}):
+        result = client.post(path, headers=cart_headers, json={"dish_id": "D0226", **fields})
+        assert result.status_code == 422
+    assert client.post(path, headers=cart_headers, json={"dish_id": "unknown"}).status_code == 404
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+
+
+def test_cart_cumulative_limit(client, cart_headers):
+    path = "/api/cart/items"
+    body = {"dish_id": "D0226", "quantity": 100}
+    assert client.post(path, headers=cart_headers, json=body).status_code == 200
+    assert client.post(path, headers=cart_headers, json={"dish_id": "D0226"}).status_code == 422
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 100
+
+
+def test_cart_requires_login(client):
+    assert client.get("/api/cart").status_code == 401
+    assert client.post("/api/cart/items", json={"dish_id": "D0226"}).status_code == 401
+
+
 def test_food_search(client):
 
     response = create_eval_user(
