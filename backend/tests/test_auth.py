@@ -1366,6 +1366,122 @@ def test_tracking_invalid_input(client, cart_headers):
     assert client.get("/api/orders/" + str(uuid4()), headers=cart_headers).status_code == 404
 
 
+def test_mcp_auth(client, monkeypatch):
+    monkeypatch.delenv("MCP_ALLOWED_ORIGINS", raising=False)
+    assert client.post("/mcp", json={}).status_code == 401
+    assert client.post("/mcp", headers={"Authorization": "Bearer invalid"}, json={}).status_code == 401
+    assert client.post("/mcp", headers={"Origin": "https://untrusted.invalid"}, json={}).status_code == 403
+
+
+def mcp_scenario(headers, scenario):
+    import anyio
+    import httpx
+    from mcp import ClientSession
+    from mcp.client.streamable_http import streamable_http_client
+
+    async def run():
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app), headers=headers, timeout=60,
+        ) as http:
+            async with streamable_http_client(
+                "http://localhost/mcp", http_client=http, terminate_on_close=False
+            ) as (reader, writer, _):
+                async with ClientSession(reader, writer) as session:
+                    await session.initialize()
+                    await scenario(session)
+
+    anyio.run(run)
+
+
+def test_mcp_order_flow(client, cart_headers, monkeypatch):
+    from datetime import UTC, datetime
+    from app.services import tracking
+
+    # Keep cancellation inside its window even on slow database connections.
+    monkeypatch.setattr(tracking, "now_utc", lambda: datetime.min.replace(tzinfo=UTC))
+
+    async def scenario(session):
+        tools = (await session.list_tools()).tools
+        assert {tool.name for tool in tools} == {
+            "search_restaurants", "get_menu", "add_to_cart", "view_cart",
+            "preview_order", "place_order", "track_order", "cancel_order",
+        }
+        for tool in tools:
+            assert tool.inputSchema["type"] == tool.outputSchema["type"] == "object"
+            assert "user_id" not in tool.inputSchema["properties"]
+
+        async def call(name, **kwargs):
+            result = await session.call_tool(name, kwargs)
+            assert not result.isError, result.content
+            assert result.structuredContent is not None
+            return result.structuredContent
+
+        found = await call("search_restaurants", max_price=500)
+        assert any(r["restaurant_id"] == "R010" for r in found["restaurants"])
+        menu = await call("get_menu", restaurant_id="R010")
+        dish = next(d for d in menu["dishes"] if d["dish_id"] == "D0226")
+        assert (await call("add_to_cart", dish_id=dish["dish_id"]))["total_amount"] == dish["price"]
+        assert (await call("view_cart"))["total_quantity"] == 1
+        quote = await call("preview_order")
+        approval = {"confirmation_id": quote["confirmation_id"], "confirmed": True}
+        placed = (await call("place_order", **approval))["result"]
+        assert placed["status"] == "PLACED"
+        assert (await session.call_tool("place_order", approval)).isError
+        ref = {"order_id": placed["order_id"]}
+        assert (await call("track_order", **ref))["order_id"] == ref["order_id"]
+        assert (await call("cancel_order", **ref))["status"] == "CANCELLED"
+
+    mcp_scenario(cart_headers, scenario)
+
+
+def test_mcp_guardrails(client, cart_headers):
+    async def scenario(session):
+        for name, args in [
+            ("add_to_cart", {"dish_id": "D0826"}),
+            ("add_to_cart", {"dish_id": "D0227"}),
+            ("add_to_cart", {"dish_id": "D0226", "quantity": -1}),
+            ("add_to_cart", {"dish_id": "D0226", "user_id": str(uuid4())}),
+            ("place_order", {"confirmed": True}),
+            ("place_order", {"confirmation_id": str(uuid4()), "confirmed": True}),
+        ]:
+            assert (await session.call_tool(name, args)).isError
+        cart = await session.call_tool("view_cart", {})
+        assert cart.structuredContent["items"] == []
+
+    mcp_scenario(cart_headers, scenario)
+
+
+def test_mcp_isolation(client, cart_headers):
+    approval = checkout_preview(client, cart_headers)
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+
+    async def scenario(session):
+        view = await session.call_tool("view_cart", {})
+        assert view.structuredContent["items"] == []
+        assert (await session.call_tool("place_order", approval)).isError
+
+    mcp_scenario(other, scenario)
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+
+
+def test_mcp_extra_confirmation(client, cart_headers):
+    async def scenario(session):
+        added = await session.call_tool("add_to_cart", {"dish_id": "D0226", "quantity": 8})
+        assert added.structuredContent["requires_extra_confirmation"] is True
+        quote = await session.call_tool("preview_order", {})
+        approval = {"confirmation_id": quote.structuredContent["confirmation_id"], "confirmed": True}
+        assert (await session.call_tool("place_order", approval)).isError
+        approval["accept_over_budget"] = True
+        first = await session.call_tool("place_order", approval)
+        challenge = first.structuredContent["result"]
+        assert challenge["status"] == "EXTRA_CONFIRMATION_REQUIRED"
+        approval["extra_confirmation_id"] = challenge["extra_confirmation_id"]
+        final = await session.call_tool("place_order", approval)
+        assert final.structuredContent["result"]["status"] == "PLACED"
+
+    mcp_scenario(cart_headers, scenario)
+
+
 def test_food_search(client):
 
     response = create_eval_user(

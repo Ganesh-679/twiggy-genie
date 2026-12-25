@@ -1,3 +1,4 @@
+from app.api.mcp_endpoint import router as mcp_router
 from app.api.tracking import router as tracking_router
 from app.api.checkout import router as checkout_router
 from app.api.cart import router as cart_router
@@ -28,6 +29,7 @@ app.include_router(restaurant_router)
 app.include_router(cart_router)
 app.include_router(checkout_router)
 app.include_router(tracking_router)
+app.include_router(mcp_router)
 
 
 @app.get("/")
