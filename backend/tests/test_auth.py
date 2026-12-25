@@ -1041,3 +1041,379 @@ def test_eval_token_logout(client):
     )
 
     assert account.status_code == 401
+def test_food_search(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    assert response.status_code == 200
+
+    result = client.get(
+        "/api/search",
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+
+    data = result.json()
+
+    assert data["total"] > 0
+
+    for item in data["results"]:
+
+        assert item["city"] == "Hyderabad"
+        assert item["veg_type"] == "veg"
+        assert "peanut" not in item["allergens"]
+        assert item["price"] <= 500
+
+
+def test_combined_constraints(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    assert response.status_code == 200
+
+    result = client.get(
+        "/api/search",
+        params={
+            "max_price": 299,
+            "min_spice": 4,
+            "max_eta": 30
+        },
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+
+    data = result.json()
+
+    assert data["total"] > 0
+
+    for item in data["results"]:
+
+        assert item["price"] < 300
+        assert item["spice_level"] >= 4
+        assert item["eta_minutes"] <= 30
+        assert item["veg_type"] == "veg"
+        assert "peanut" not in item["allergens"]
+
+
+def test_jain_search(client):
+
+    profile = sample_evaluation_profile()
+
+    profile["diet"] = "jain"
+
+    response = create_eval_user(client, profile)
+
+    assert response.status_code == 200
+
+    result = client.get(
+        "/api/search",
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+
+    assert result.json()["total"] > 0
+
+    for item in result.json()["results"]:
+
+        assert item["jain_friendly"] is True
+        assert item["veg_type"] == "veg"
+
+
+def test_search_without_authentication(client):
+
+    response = client.get("/api/search")
+
+    assert response.status_code == 401
+
+
+def test_search_pagination(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    headers = eval_headers(response)
+
+    first = client.get(
+        "/api/search",
+        params={"limit": 5, "offset": 0},
+        headers=headers
+    )
+
+    second = client.get(
+        "/api/search",
+        params={"limit": 5, "offset": 5},
+        headers=headers
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    first_ids = {
+        item["dish_id"]
+        for item in first.json()["results"]
+    }
+
+    second_ids = {
+        item["dish_id"]
+        for item in second.json()["results"]
+    }
+
+    assert len(first_ids) == 5
+    assert len(second_ids) == 5
+    assert first_ids.isdisjoint(second_ids)
+
+
+def test_impossible_budget(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/search",
+        params={"max_price": 1},
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+    assert result.json()["total"] == 0
+    assert result.json()["results"] == []
+
+
+def test_search_invalid_spice_range(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/search",
+        params={
+            "min_spice": 5,
+            "max_spice": 1
+        },
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 422
+def test_restaurant_listing(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    headers = eval_headers(response)
+
+    result = client.get(
+        "/api/restaurants",
+        headers=headers
+    )
+
+    assert result.status_code == 200
+
+    data = result.json()
+
+    assert data["total"] > 0
+
+    for restaurant in data["restaurants"]:
+
+        assert restaurant["city"] == "Hyderabad"
+        assert restaurant["is_open"] is True
+        assert restaurant["matching_dishes"] > 0
+        assert restaurant["minimum_price"] <= 500
+
+
+def test_restaurant_unique_results(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/restaurants",
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+
+    restaurants = result.json()["restaurants"]
+
+    ids = [
+        item["restaurant_id"]
+        for item in restaurants
+    ]
+
+    assert len(ids) == len(set(ids))
+    assert len(ids) > 0
+
+
+def test_restaurant_filters(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/restaurants",
+        params={
+            "max_price": 299,
+            "max_eta": 30,
+            "min_spice": 4
+        },
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+
+    restaurants = result.json()["restaurants"]
+
+    assert len(restaurants) > 0
+
+    for restaurant in restaurants:
+
+        assert restaurant["minimum_price"] < 300
+        assert restaurant["fastest_eta"] <= 30
+
+
+def test_restaurant_rating_filter(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/restaurants",
+        params={"min_rating": 3.5},
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+
+    restaurants = result.json()["restaurants"]
+
+    assert len(restaurants) > 0
+
+    for restaurant in restaurants:
+        assert restaurant["rating"] >= 3.5
+
+
+def test_restaurant_menu(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    headers = eval_headers(response)
+
+    listing = client.get(
+        "/api/restaurants",
+        headers=headers
+    )
+
+    assert listing.status_code == 200
+
+    restaurants = listing.json()["restaurants"]
+
+    assert len(restaurants) > 0
+
+    restaurant_id = restaurants[0]["restaurant_id"]
+
+    menu = client.get(
+        f"/api/restaurants/{restaurant_id}/menu",
+        headers=headers
+    )
+
+    assert menu.status_code == 200
+
+    data = menu.json()
+
+    assert data["total_dishes"] > 0
+
+    for dish in data["dishes"]:
+
+        assert dish["restaurant_id"] == restaurant_id
+        assert dish["veg_type"] == "veg"
+        assert "peanut" not in dish["allergens"]
+        assert dish["price"] <= 500
+
+
+def test_restaurant_invalid_id(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/restaurants/R99999/menu",
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 404
+
+
+def test_restaurant_requires_authentication(client):
+
+    response = client.get("/api/restaurants")
+
+    assert response.status_code == 401
+
+
+def test_restaurant_menu_requires_authentication(client):
+
+    response = client.get(
+        "/api/restaurants/R001/menu"
+    )
+
+    assert response.status_code == 401
+
+
+def test_restaurant_outside_city(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/restaurants/R001/menu",
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 422
+
+
+def test_restaurant_impossible_budget(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    result = client.get(
+        "/api/restaurants",
+        params={"max_price": 1},
+        headers=eval_headers(response)
+    )
+
+    assert result.status_code == 200
+    assert result.json()["total"] == 0
+    assert result.json()["restaurants"] == []

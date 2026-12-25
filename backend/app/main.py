@@ -1,3 +1,5 @@
+from app.api.restaurant import router as restaurant_router
+
 from fastapi import FastAPI
 
 from app.api.auth import router as auth_router
@@ -6,6 +8,7 @@ from app.api.profile import router as profile_router
 
 from app.api.evaluation import router as evaluation_router
 
+from app.api.search import router as search_router
 
 app = FastAPI(
     title="Twiggy Genie",
@@ -17,6 +20,8 @@ app = FastAPI(
 app.include_router(auth_router)
 app.include_router(profile_router)
 app.include_router(evaluation_router)
+app.include_router(search_router)
+app.include_router(restaurant_router)
 
 
 @app.get("/")
