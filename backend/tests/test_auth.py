@@ -1482,6 +1482,455 @@ def test_mcp_extra_confirmation(client, cart_headers):
     mcp_scenario(cart_headers, scenario)
 
 
+@pytest.fixture
+def chat_plan(monkeypatch):
+    from app.api import chat
+    from app.agent.read_only import Plan
+
+    monkeypatch.setenv("GROQ_API_KEY", "fake")
+    limiter = RateLimiter()
+    limiter.limits = {"/api/chat": 30}
+    monkeypatch.setattr(chat, "chat_limit", limiter)
+
+    def select(name, **kwargs):
+        monkeypatch.setattr(chat, "plan_read", lambda *a, **k: Plan(name, kwargs, 15, 5))
+
+    return select
+
+
+def test_chat_search(client, cart_headers, chat_plan):
+    chat_plan("search_restaurants", veg_only=True, max_eta=30, max_price=300)
+    result = client.post("/api/chat", headers=cart_headers, json={"message": "Veg food"})
+    assert result.status_code == 200, result.text
+    body = result.json()
+    assert body["tool_calls"] == 1
+    assert body["data"]["city"] == "Hyderabad"
+    assert body["data"]["restaurants"]
+    for row in body["data"]["restaurants"]:
+        assert row["minimum_price"] <= 300 and row["fastest_eta"] <= 30
+        assert "description" not in row
+    assert body["data"]["restaurants"][0]["name"] in body["reply"]
+
+
+def test_chat_menu(client, cart_headers, chat_plan):
+    chat_plan("get_menu", restaurant_id="R010")
+    result = client.post("/api/chat", headers=cart_headers, json={"message": "Menu R010"})
+    dishes = result.json()["data"]["dishes"]
+    assert dishes
+    assert all(d["veg_type"] == "veg" and "peanut" not in d["allergens"] for d in dishes)
+
+
+def test_chat_cart_isolation(client, cart_headers, chat_plan):
+    chat_plan("view_cart")
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    assert client.post("/api/cart/items", headers=cart_headers, json={"dish_id": "D0226"}).status_code == 200
+    for headers, count in [(cart_headers, 1), (other, 0)]:
+        result = client.post("/api/chat", headers=headers, json={"message": "My cart"})
+        assert result.json()["data"]["total_quantity"] == count
+
+
+def test_chat_clarify(client, cart_headers, chat_plan):
+    chat_plan("clarify", question="Which cuisine would you like?")
+    body = client.post("/api/chat", headers=cart_headers, json={"message": "Something nice"}).json()
+    assert body["data"] is None and body["tool_calls"] == 0
+    assert body["reply"] == "Which cuisine would you like?"
+
+
+def test_chat_no_results(client, cart_headers, chat_plan):
+    chat_plan("search_restaurants", max_price=1)
+    body = client.post("/api/chat", headers=cart_headers, json={"message": "Under Rs 1"}).json()
+    assert body["data"]["total"] == 0 and "No matching" in body["reply"]
+
+
+def test_chat_no_writes(client, cart_headers, chat_plan):
+    chat_plan("add_to_cart", dish_id="D0226")
+    result = client.post("/api/chat", headers=cart_headers, json={"message": "Add it"})
+    assert result.status_code == 502
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+
+
+def test_chat_auth_and_input(client, cart_headers, chat_plan):
+    assert client.post("/api/chat", json={"message": "Hi"}).status_code == 401
+    for payload in [{"message": "  "}, {"message": "Hi", "user_id": str(uuid4())}]:
+        assert client.post("/api/chat", headers=cart_headers, json=payload).status_code == 422
+
+
+def test_chat_live(client, cart_headers):
+    import os
+    if os.getenv("TWIGGY_LIVE_CHAT") != "1":
+        pytest.skip("Live Groq request requires TWIGGY_LIVE_CHAT=1")
+    message = "Find vegetarian restaurants with meals costing at most 300 rupees and delivery within 30 minutes."
+    result = client.post("/api/chat", headers=cart_headers, json={"message": message})
+    assert result.status_code == 200, result.text
+    body = result.json()
+    print("Action:", body["action"], body["arguments"])
+    print("Tokens:", body["prompt_tokens"], body["completion_tokens"])
+    print(body["reply"].replace("—", "-"))
+    assert body["action"] == "search_restaurants"
+    assert {"max_price": 300, "max_eta": 30, "veg_only": True}.items() <= body["arguments"].items()
+    assert body["data"]["city"] == "Hyderabad" and body["data"]["restaurants"]
+    assert all(row["fastest_eta"] <= 30 and row["minimum_price"] <= 300
+               for row in body["data"]["restaurants"])
+    print("LIVE CHAT SEARCH PASSED")
+    assert len(body["data"]["restaurants"]) >= 2
+    menu = browse_message(client, cart_headers, "Show me the second one", body["context_token"]).json()
+    assert menu["data"]["restaurant_id"] == body["data"]["restaurants"][1]["restaurant_id"]
+    assert menu["data"]["dishes"]
+    assert all(d["price"] <= 300 and d["eta_minutes"] <= 30 and d["veg_type"] == "veg"
+               and "peanut" not in d["allergens"] for d in menu["data"]["dishes"])
+    print(menu["reply"].replace("—", "-"))
+    print("LIVE FOLLOW-UP PASSED")
+    choices = menu["data"]["dishes"]
+    index = 1 if len(choices) > 1 else 0
+    command = "add second dish" if index else "add first dish"
+    added = send_turn(client, cart_headers, menu, command)
+    assert added["data"]["items"][0]["dish_id"] == choices[index]["dish_id"]
+    changed = send_turn(client, cart_headers, added, "make it two")
+    total = send_turn(client, cart_headers, changed, "what's my total?")
+    assert total["data"]["total_amount"] == 2 * choices[index]["price"]
+    print(total["reply"].replace("—", "-"))
+    removed = send_turn(client, cart_headers, total, "remove that")
+    assert removed["data"]["items"] == []
+    print("LIVE CART EDITS PASSED")
+    restored = send_turn(client, cart_headers, removed, command)
+    quote = send_turn(client, cart_headers, restored, "preview order")
+    assert quote["action"] == "preview_order"
+    receipt = send_turn(client, cart_headers, quote, "confirm order")
+    assert receipt["data"]["status"] == "PLACED"
+    assert receipt["data"]["total_amount"] == choices[index]["price"]
+    print("LIVE CHAT CHECKOUT PASSED")
+    tracked = send_turn(client, cart_headers, receipt, "Where is my order?")
+    assert tracked["action"] == "track_order"
+    assert tracked["data"]["order_id"] == receipt["data"]["order_id"]
+    assert tracked["data"]["items"][0]["dish_id"] == choices[index]["dish_id"]
+    print("LIVE CHAT TRACKING PASSED", tracked["data"]["status"])
+
+
+def browse_message(client, headers, text, token=None):
+    return client.post("/api/chat", headers=headers,
+                       json={"message": text, "context_token": token})
+
+
+@pytest.fixture
+def browse_page(client, cart_headers, chat_plan):
+    chat_plan("search_restaurants", max_price=300, veg_only=True, max_eta=30)
+    page = browse_message(client, cart_headers, "Vegetarian options").json()
+    assert page["context_token"]
+    assert len(page["data"]["restaurants"]) >= 3
+    return page
+
+
+def test_browse_selection(client, cart_headers, browse_page):
+    response = browse_message(client, cart_headers, "Show me the second one!", browse_page["context_token"])
+    assert response.status_code == 200
+    result = response.json()
+    assert result["action"] == "get_menu" and result["prompt_tokens"] == 0
+    assert result["data"]["restaurant_id"] == browse_page["data"]["restaurants"][1]["restaurant_id"]
+    assert result["data"]["dishes"]
+    for dish in result["data"]["dishes"]:
+        assert dish["veg_type"] == "veg" and "peanut" not in dish["allergens"]
+        assert dish["price"] <= 300 and dish["eta_minutes"] <= 30
+
+
+def test_browse_more(client, cart_headers, browse_page):
+    next_page = browse_message(client, cart_headers, "show more", browse_page["context_token"]).json()
+    assert next_page["data"]["restaurants"] == browse_page["data"]["restaurants"][3:6]
+    assert next_page["arguments"]["offset"] == 3
+    assert next_page["arguments"]["max_price"] == 300
+    end = browse_message(client, cart_headers, "next", next_page["context_token"]).json()
+    if browse_page["data"]["total"] <= 6:
+        assert end["action"] == "clarify"
+
+
+def test_browse_missing_context(client, cart_headers):
+    result = browse_message(client, cart_headers, "open the first one").json()
+    assert result["action"] == "clarify" and result["tool_calls"] == 0
+
+
+def test_browse_unknown_position(client, cart_headers, browse_page):
+    result = browse_message(client, cart_headers, "option 4", browse_page["context_token"]).json()
+    assert result["action"] == "clarify" and result["tool_calls"] == 0
+
+
+def test_browse_wrong_user(client, browse_page):
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    assert browse_message(client, other, "first", browse_page["context_token"]).status_code == 403
+
+
+def test_browse_tampering(client, cart_headers, browse_page):
+    bad = "x" + browse_page["context_token"]
+    assert browse_message(client, cart_headers, "first", bad).status_code == 400
+
+
+def test_browse_context_is_not_login(client, browse_page):
+    headers = {"Authorization": "Bearer " + browse_page["context_token"]}
+    assert browse_message(client, headers, "first").status_code == 401
+
+
+def test_browse_expired(client, cart_headers, chat_plan, monkeypatch):
+    from datetime import datetime, timedelta, UTC
+    from app.agent import browse
+
+    monkeypatch.setattr(browse, "now", lambda: datetime.now(UTC) - timedelta(minutes=16))
+    chat_plan("search_restaurants")
+    page = browse_message(client, cart_headers, "Find food").json()
+    assert browse_message(client, cart_headers, "first", page["context_token"]).status_code == 409
+
+
+def test_browse_veg_override(client, chat_plan):
+    headers = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg"}))
+    chat_plan("search_restaurants", veg_only=True)
+    page = browse_message(client, headers, "Only veg").json()
+    menu = browse_message(client, headers, "first", page["context_token"]).json()["data"]
+    assert menu["dishes"] and all(d["veg_type"] == "veg" for d in menu["dishes"])
+
+
+@pytest.fixture
+def turn_menu(client, cart_headers, chat_plan):
+    chat_plan("get_menu", restaurant_id="R076", max_price=300, max_eta=30)
+    menu = browse_message(client, cart_headers, "Menu R076").json()
+    assert [d["dish_id"] for d in menu["data"]["dishes"]] == ["D1884", "D1885"]
+    return menu
+
+
+def send_turn(client, headers, previous, message):
+    response = browse_message(client, headers, message, previous["context_token"])
+    assert response.status_code == 200, response.text
+    return response.json()
+
+
+def test_cart_turn_lifecycle(client, cart_headers, turn_menu):
+    added = send_turn(client, cart_headers, turn_menu, "Add the second dish to my cart")
+    assert added["data"]["items"][0]["dish_id"] == "D1885"
+    changed = send_turn(client, cart_headers, added, "Make it two")
+    total = send_turn(client, cart_headers, changed, "What's my total?")
+    assert total["data"]["total_amount"] == 572 and total["data"]["over_budget"]
+    assert "budget" in total["reply"] and total["prompt_tokens"] == 0
+    removed = send_turn(client, cart_headers, total, "Remove that")
+    assert removed["data"]["items"] == []
+
+
+def test_cart_turn_replay(client, cart_headers, turn_menu):
+    send_turn(client, cart_headers, turn_menu, "add first dish")
+    assert browse_message(client, cart_headers, "add first dish", turn_menu["context_token"]).status_code == 409
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+
+
+def test_cart_turn_other_user(client, turn_menu):
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    assert browse_message(client, other, "add first dish", turn_menu["context_token"]).status_code == 403
+    assert client.get("/api/cart", headers=other).json()["items"] == []
+
+
+def test_cart_turn_unclear(client, cart_headers, turn_menu):
+    assert browse_message(client, cart_headers, "make it two").json()["action"] == "clarify"
+    for message in ("add D0226", "add fifth dish", "remove that", "add 2"):
+        assert send_turn(client, cart_headers, turn_menu, message)["action"] == "clarify"
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+
+
+def test_cart_turn_quantity(client, cart_headers, turn_menu):
+    added = send_turn(client, cart_headers, turn_menu, "add D1885")
+    for message in ("make it 0", "make it 101"):
+        assert send_turn(client, cart_headers, added, message)["action"] == "clarify"
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+
+
+def test_cart_turn_swap(client, cart_headers, turn_menu):
+    added = send_turn(client, cart_headers, turn_menu, "add second dish")
+    changed = send_turn(client, cart_headers, added, "make it two")
+    result = send_turn(client, cart_headers, changed, "swap the paneer for something less spicy")
+    assert result["action"] == "swap_item"
+    assert result["data"]["total_quantity"] == 2
+    assert result["data"]["items"][0]["dish_id"] == "D1884"
+    assert result["data"]["total_amount"] <= changed["data"]["total_amount"]
+    denied = send_turn(client, cart_headers, result, "swap it for something less spicy")
+    assert denied["action"] == "clarify"
+    assert client.get("/api/cart", headers=cart_headers).json() == result["data"]
+
+
+def test_cart_turn_swap_rollback(client, cart_headers, turn_menu, monkeypatch):
+    from fastapi import HTTPException
+    from app.services import cart
+
+    added = send_turn(client, cart_headers, turn_menu, "add second dish")
+    edit = cart.edit_cart
+    actions = []
+
+    def fail_add(db, user_id, action, *args):
+        actions.append(action)
+        if action == "add":
+            raise HTTPException(409, "Unavailable")
+        return edit(db, user_id, action, *args)
+
+    monkeypatch.setattr(cart, "edit_cart", fail_add)
+    result = browse_message(client, cart_headers, "swap it for something less spicy", added["context_token"])
+    assert result.status_code == 409 and actions == ["remove", "add"]
+    assert client.get("/api/cart", headers=cart_headers).json() == added["data"]
+
+
+def chat_quote(client, headers, quantity=1):
+    response = client.post("/api/cart/items", headers=headers,
+                           json={"dish_id": "D0226", "quantity": quantity})
+    assert response.status_code == 200
+    quote = browse_message(client, headers, "Place my order").json()
+    assert quote["action"] == "preview_order"
+    assert quote["data"]["cart"]["total_amount"] == 272 * quantity
+    assert "Hyderabad" in quote["reply"] and "ETA" in quote["reply"]
+    assert client.get("/api/cart", headers=headers).json()["total_quantity"] == quantity
+    return quote
+
+
+def test_checkout_turn_normal(client, cart_headers, chat_plan):
+    quote = chat_quote(client, cart_headers)
+    for message in ("Yes", "confirm order?", "confirm order and add fries", "confirm again"):
+        assert send_turn(client, cart_headers, quote, message)["action"] == "clarify"
+    placed = send_turn(client, cart_headers, quote, "Confirm order")
+    assert placed["data"]["status"] == "PLACED" and placed["data"]["total_amount"] == 272
+    tracked = send_turn(client, cart_headers, placed, "track it")
+    assert tracked["data"]["order_id"] == placed["data"]["order_id"]
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+    assert browse_message(client, cart_headers, "confirm order", quote["context_token"]).status_code == 409
+
+
+def test_checkout_turn_budget(client, cart_headers, chat_plan):
+    quote = chat_quote(client, cart_headers, 2)
+    assert "confirm over budget" in quote["reply"]
+    assert send_turn(client, cart_headers, quote, "confirm order")["action"] == "clarify"
+    placed = send_turn(client, cart_headers, quote, "confirm over budget")
+    assert placed["action"] == "place_order" and placed["data"]["total_amount"] == 544
+
+
+def test_checkout_turn_high_value(client, cart_headers, chat_plan):
+    quote = chat_quote(client, cart_headers, 8)
+    first = send_turn(client, cart_headers, quote, "confirm over budget")
+    assert first["action"] == "confirm_again"
+    retry = send_turn(client, cart_headers, quote, "confirm over budget")
+    assert retry["data"] == first["data"]
+    assert send_turn(client, cart_headers, first, "confirm over budget")["action"] == "clarify"
+    placed = send_turn(client, cart_headers, first, "confirm again")
+    assert placed["data"]["status"] == "PLACED" and placed["data"]["total_amount"] == 2176
+
+
+@pytest.mark.parametrize("quantity", [1, 8])
+def test_checkout_turn_decline(client, cart_headers, chat_plan, quantity):
+    quote = chat_quote(client, cart_headers, quantity)
+    pending = quote if quantity == 1 else send_turn(client, cart_headers, quote, "confirm over budget")
+    assert send_turn(client, cart_headers, pending, "cancel checkout")["action"] == "decline_checkout"
+    command = "confirm order" if quantity == 1 else "confirm again"
+    assert browse_message(client, cart_headers, command, pending["context_token"]).status_code == 410
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == quantity
+
+
+def test_checkout_turn_changed(client, cart_headers, chat_plan):
+    quote = chat_quote(client, cart_headers)
+    edit = send_turn(client, cart_headers, quote, "make it two")
+    assert edit["data"]["total_quantity"] == 2
+    assert send_turn(client, cart_headers, edit, "confirm order")["action"] == "clarify"
+    assert browse_message(client, cart_headers, "confirm order", quote["context_token"]).status_code == 409
+
+
+def test_checkout_turn_expired(client, cart_headers, chat_plan, monkeypatch):
+    from datetime import timedelta
+    from app.services import checkout
+
+    quote = chat_quote(client, cart_headers)
+    later = checkout.now_utc() + timedelta(minutes=6)
+    monkeypatch.setattr(checkout, "now_utc", lambda: later)
+    assert browse_message(client, cart_headers, "confirm order", quote["context_token"]).status_code == 410
+
+
+def test_checkout_turn_isolation(client, cart_headers, chat_plan):
+    quote = chat_quote(client, cart_headers)
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    assert browse_message(client, other, "confirm order", quote["context_token"]).status_code == 403
+    assert browse_message(client, cart_headers, "confirm order").json()["action"] == "clarify"
+    chat_plan("place_order", confirmed=True)
+    assert browse_message(client, cart_headers, "recommend food", quote["context_token"]).status_code == 502
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+
+
+def test_order_turn_empty(client, cart_headers, chat_plan):
+    result = browse_message(client, cart_headers, "my orders").json()
+    assert result["data"] == []
+    for text in ("cancel it", "confirm cancellation", "track first"):
+        assert send_turn(client, cart_headers, result, text)["action"] == "clarify"
+
+
+def test_order_turn_history(client, cart_headers, chat_plan, tracked_order):
+    path, advance = tracked_order
+    advance(15)
+    history = browse_message(client, cart_headers, "order history").json()
+    assert history["data"][0]["status"] == "ACCEPTED"
+    assert send_turn(client, cart_headers, history, "track second")["action"] == "clarify"
+    detail = send_turn(client, cart_headers, history, "track first")
+    assert detail["data"]["order_id"] == path.split("/")[-1]
+    assert detail["data"]["items"][0]["dish_id"] == "D0226"
+    advance(120)
+    delivered = send_turn(client, cart_headers, detail, "Where's my order?")
+    assert delivered["data"]["status"] == "DELIVERED"
+    assert len(delivered["data"]["timeline"]) == 5
+    assert send_turn(client, cart_headers, delivered, "cancel it")["action"] == "track_order"
+
+
+def test_order_turn_cancel(client, cart_headers, chat_plan, tracked_order):
+    path, advance = tracked_order
+    advance(44)
+    review = browse_message(client, cart_headers, "cancel my order").json()
+    assert review["action"] == "review_cancellation" and review["data"]["status"] == "ACCEPTED"
+    for text in ("yes", "confirm cancellation?", "confirm"):
+        assert send_turn(client, cart_headers, review, text)["action"] == "clarify"
+    assert client.get(path, headers=cart_headers).json()["status"] == "ACCEPTED"
+    for _ in range(2):
+        result = send_turn(client, cart_headers, review, "confirm cancellation")
+        assert result["data"]["status"] == "CANCELLED"
+        assert sum(e["status"] == "CANCELLED" for e in result["data"]["timeline"]) == 1
+
+
+def test_order_turn_keep(client, cart_headers, chat_plan, tracked_order):
+    path, _ = tracked_order
+    review = browse_message(client, cart_headers, "cancel order").json()
+    keep = send_turn(client, cart_headers, review, "keep it")
+    assert keep["action"] == "keep_order"
+    assert send_turn(client, cart_headers, keep, "confirm cancellation")["action"] == "clarify"
+    assert client.get(path, headers=cart_headers).json()["status"] == "PLACED"
+
+
+def test_order_turn_too_late(client, cart_headers, chat_plan, tracked_order):
+    path, advance = tracked_order
+    advance(44)
+    review = browse_message(client, cart_headers, "cancel my order").json()
+    advance(45)
+    result = browse_message(client, cart_headers, "confirm cancellation", review["context_token"])
+    assert result.status_code == 409
+    assert client.get(path, headers=cart_headers).json()["status"] == "PREPARING"
+
+
+def test_order_turn_isolation(client, cart_headers, chat_plan, tracked_order):
+    path, _ = tracked_order
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    review = browse_message(client, cart_headers, "cancel my order").json()
+    assert browse_message(client, other, "confirm cancellation", review["context_token"]).status_code == 403
+    for verb in ("track", "cancel"):
+        assert browse_message(client, other, verb + " " + path.split("/")[-1]).status_code == 404
+    chat_plan("cancel_order", order_id=path.split("/")[-1])
+    assert browse_message(client, cart_headers, "recommend food", review["context_token"]).status_code == 502
+    assert client.get(path, headers=cart_headers).json()["status"] == "PLACED"
+
+
+def test_order_turn_multiple(client, cart_headers, chat_plan, tracked_order):
+    body = checkout_preview(client, cart_headers)
+    assert client.post("/api/orders/place", headers=cart_headers, json=body).status_code == 200
+    history = browse_message(client, cart_headers, "cancel my order").json()
+    assert history["action"] == "order_history" and len(history["data"]) == 2
+    review = send_turn(client, cart_headers, history, "cancel second")
+    assert review["data"]["order_id"] == history["data"][1]["order_id"]
+    result = send_turn(client, cart_headers, review, "confirm cancellation")
+    assert result["data"]["status"] == "CANCELLED"
+    other = send_turn(client, cart_headers, history, "track first")
+    assert other["data"]["status"] == "PLACED"
+
+
 def test_food_search(client):
 
     response = create_eval_user(
