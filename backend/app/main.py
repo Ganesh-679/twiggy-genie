@@ -1,3 +1,4 @@
+from app.api.tracking import router as tracking_router
 from app.api.checkout import router as checkout_router
 from app.api.cart import router as cart_router
 from app.api.restaurant import router as restaurant_router
@@ -26,6 +27,7 @@ app.include_router(search_router)
 app.include_router(restaurant_router)
 app.include_router(cart_router)
 app.include_router(checkout_router)
+app.include_router(tracking_router)
 
 
 @app.get("/")

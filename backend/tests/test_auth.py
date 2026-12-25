@@ -1272,6 +1272,100 @@ def test_checkout_atomic_rollback(client, cart_headers):
     assert retry.json()["status"] == "PLACED"
 
 
+@pytest.fixture
+def tracked_order(client, cart_headers, monkeypatch):
+    from datetime import datetime, timedelta, UTC
+    from app.services import tracking
+
+    body = checkout_preview(client, cart_headers)
+    placed = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert placed.status_code == 200, placed.text
+    path = "/api/orders/" + placed.json()["order_id"]
+    # Freeze progress before the first read, then use the DB timestamp as origin.
+    monkeypatch.setattr(tracking, "now_utc", lambda: datetime.min.replace(tzinfo=UTC))
+    first = client.get(path, headers=cart_headers)
+    assert first.status_code == 200, first.text
+    origin = datetime.fromisoformat(first.json()["created_at"])
+
+    def advance(seconds):
+        monkeypatch.setattr(tracking, "now_utc", lambda: origin + timedelta(seconds=seconds))
+
+    advance(0)
+    return path, advance
+
+
+def test_tracking_stages(client, cart_headers, tracked_order):
+    path, advance = tracked_order
+    expected = ["PLACED", "ACCEPTED", "PREPARING", "OUT_FOR_DELIVERY", "DELIVERED"]
+    for index, seconds in enumerate([0, 15, 45, 90, 120]):
+        advance(seconds)
+        data = client.get(path, headers=cart_headers).json()
+        assert data["status"] == expected[index]
+        assert data["can_cancel"] == (index < 2)
+        assert [e["status"] for e in data["timeline"]] == expected[:index + 1]
+        assert data["items"][0]["dish_id"] == "D0226"
+        assert data["total_amount"] == 272
+
+
+def test_tracking_catch_up(client, cart_headers, tracked_order):
+    from datetime import datetime
+
+    path, advance = tracked_order
+    advance(600)
+    history = client.get("/api/orders?limit=1", headers=cart_headers).json()
+    assert history[0]["status"] == "DELIVERED"
+    assert history[0]["order_id"] == path.split("/")[-1]
+    assert client.get("/api/orders?offset=1", headers=cart_headers).json() == []
+    data = client.get(path, headers=cart_headers).json()
+    times = [datetime.fromisoformat(e["created_at"]) for e in data["timeline"]]
+    assert [(t - times[0]).total_seconds() for t in times] == [0, 15, 45, 90, 120]
+    assert client.get(path, headers=cart_headers).json() == data
+
+
+@pytest.mark.parametrize("seconds", [0, 44])
+def test_tracking_cancel_once(client, cart_headers, tracked_order, seconds):
+    path, advance = tracked_order
+    advance(seconds)
+    data = client.post(path + "/cancel", headers=cart_headers).json()
+    assert data["status"] == "CANCELLED" and not data["can_cancel"]
+    assert data["timeline"][-1]["status"] == "CANCELLED"
+    advance(300)
+    assert client.post(path + "/cancel", headers=cart_headers).json() == data
+    assert client.get(path, headers=cart_headers).json() == data
+
+
+def test_tracking_late_cancel(client, cart_headers, tracked_order):
+    path, advance = tracked_order
+    for seconds, status in [(45, "PREPARING"), (90, "OUT_FOR_DELIVERY"), (120, "DELIVERED")]:
+        advance(seconds)
+        denied = client.post(path + "/cancel", headers=cart_headers)
+        assert denied.status_code == 409
+        assert client.get(path, headers=cart_headers).json()["status"] == status
+
+
+def test_tracking_isolation(client, cart_headers, tracked_order):
+    path, _ = tracked_order
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    assert client.get("/api/orders", headers=other).json() == []
+    assert client.get(path, headers=other).status_code == 404
+    assert client.post(path + "/cancel", headers=other).status_code == 404
+    assert client.get(path, headers=cart_headers).json()["status"] == "PLACED"
+
+
+def test_tracking_requires_login(client):
+    path = "/api/orders/" + str(uuid4())
+    assert client.get("/api/orders").status_code == 401
+    assert client.get(path).status_code == 401
+    assert client.post(path + "/cancel").status_code == 401
+
+
+def test_tracking_invalid_input(client, cart_headers):
+    assert client.get("/api/orders?limit=101", headers=cart_headers).status_code == 422
+    assert client.get("/api/orders?offset=-1", headers=cart_headers).status_code == 422
+    assert client.get("/api/orders/invalid", headers=cart_headers).status_code == 422
+    assert client.get("/api/orders/" + str(uuid4()), headers=cart_headers).status_code == 404
+
+
 def test_food_search(client):
 
     response = create_eval_user(
