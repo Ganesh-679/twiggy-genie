@@ -1122,6 +1122,156 @@ def test_cart_requires_login(client):
     assert client.post("/api/cart/items", json={"dish_id": "D0226"}).status_code == 401
 
 
+def checkout_preview(client, headers, quantity=1):
+    added = client.post("/api/cart/items", headers=headers,
+                        json={"dish_id": "D0226", "quantity": quantity})
+    assert added.status_code == 200, added.text
+    preview = client.post("/api/orders/preview", headers=headers)
+    assert preview.status_code == 200, preview.text
+    data = preview.json()
+    assert data["cart"]["total_amount"] == quantity * 272
+    assert data["eta_minutes"] > 0
+    assert data["delivery_address"]["city"] == "Hyderabad"
+    return {"confirmation_id": data["confirmation_id"], "confirmed": True}
+
+
+def test_checkout_place_and_replay(client, cart_headers):
+    body = checkout_preview(client, cart_headers)
+    result = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert result.status_code == 200, result.text
+    assert result.json()["status"] == "PLACED"
+    assert result.json()["total_amount"] == 272
+    assert result.json()["order_id"]
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+    retry = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert retry.status_code == 409
+    assert "already used" in retry.json()["detail"]
+
+
+def test_checkout_empty_or_unauthenticated(client, cart_headers):
+    assert client.post("/api/orders/preview").status_code == 401
+    assert client.post("/api/orders/preview", headers=cart_headers).status_code == 409
+    assert client.post("/api/orders/place", headers=cart_headers,
+                       json={"confirmed": True}).status_code == 422
+    fake = {"confirmation_id": str(uuid4()), "confirmed": True}
+    assert client.post("/api/orders/place", headers=cart_headers, json=fake).status_code == 404
+
+
+def test_checkout_cannot_forge_consent_or_price(client, cart_headers):
+    body = checkout_preview(client, cart_headers)
+    for changes, code in [({"confirmed": False}, 409), ({"confirmed": "yes"}, 422),
+                          ({"total_amount": 1}, 422), ({"user_id": str(uuid4())}, 422)]:
+        result = client.post("/api/orders/place", headers=cart_headers, json=body | changes)
+        assert result.status_code == code
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+
+
+def test_checkout_other_user(client, cart_headers):
+    body = checkout_preview(client, cart_headers)
+    other = eval_headers(create_eval_user(client, sample_evaluation_profile()))
+    assert client.post("/api/orders/place", headers=other, json=body).status_code == 404
+    assert client.post("/api/orders/place", headers=cart_headers, json=body).status_code == 200
+
+
+def test_checkout_cart_changed_then_restored(client, cart_headers):
+    body = checkout_preview(client, cart_headers)
+    for n in [2, 1]:
+        assert client.patch("/api/cart/items/D0226", headers=cart_headers,
+                            json={"quantity": n}).status_code == 200
+    result = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert result.status_code == 409
+    assert "changed" in result.json()["detail"]
+
+
+def test_checkout_expiry(client, cart_headers, monkeypatch):
+    from datetime import timedelta
+    from app.services import checkout
+
+    body = checkout_preview(client, cart_headers)
+    later = checkout.now_utc() + timedelta(minutes=6)
+    monkeypatch.setattr(checkout, "now_utc", lambda: later)
+    result = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert result.status_code == 410
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+
+
+def test_checkout_budget(client, cart_headers):
+    body = checkout_preview(client, cart_headers, 2)
+    denied = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert denied.status_code == 409
+    assert "budget" in denied.json()["detail"]
+    body["accept_over_budget"] = True
+    result = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert result.json()["status"] == "PLACED"
+
+
+def test_checkout_high_value(client, cart_headers):
+    body = checkout_preview(client, cart_headers, 8)
+    body["accept_over_budget"] = True
+
+    def submit(**extra):
+        return client.post("/api/orders/place", headers=cart_headers, json=body | extra)
+
+    assert submit(extra_confirmation_id=str(uuid4())).status_code == 409
+    first = submit().json()
+    assert first["status"] == "EXTRA_CONFIRMATION_REQUIRED"
+    assert first["total_amount"] == 2176
+    challenge = first["extra_confirmation_id"]
+    assert submit().json()["extra_confirmation_id"] == challenge
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 8
+    assert submit(extra_confirmation_id=str(uuid4())).status_code == 409
+    assert submit(extra_confirmation_id=challenge).json()["status"] == "PLACED"
+    assert submit(extra_confirmation_id=challenge).status_code == 409
+
+
+@pytest.mark.parametrize("change", ["price", "closed", "address", "allergen"])
+def test_checkout_rechecks_saved_data(client, cart_headers, change):
+    from sqlalchemy import update
+    from app.models import Address, Dish, Restaurant
+    from app.core.security import decode_access_token
+    from uuid import UUID
+
+    body = checkout_preview(client, cart_headers)
+    user_id = UUID(decode_access_token(cart_headers["Authorization"].split()[1])["sub"])
+    # Use the test transaction only. Roll back simulated changes before leaving.
+    statements = {
+        "price": update(Dish).where(Dish.id == "D0226").values(price=273),
+        "closed": update(Restaurant).where(Restaurant.id == "R010").values(is_open=False),
+        "address": update(Address).where(Address.user_id == user_id).values(address_line="Changed"),
+        "allergen": update(Dish).where(Dish.id == "D0226").values(allergens=["peanut"]),
+    }
+    dependency = app.dependency_overrides[get_db]()
+    session = next(dependency)
+    try:
+        session.execute(statements[change])
+        result = client.post("/api/orders/place", headers=cart_headers, json=body)
+        assert result.status_code == 409, result.text
+    finally:
+        session.rollback()
+        dependency.close()
+
+
+def test_checkout_atomic_rollback(client, cart_headers):
+    from fastapi import HTTPException
+    from sqlalchemy import event
+    from app.models import OrderEvent
+
+    body = checkout_preview(client, cart_headers)
+
+    def fail_event(mapper, connection, target):
+        raise HTTPException(503, "Simulated event failure")
+
+    event.listen(OrderEvent, "before_insert", fail_event)
+    try:
+        result = client.post("/api/orders/place", headers=cart_headers, json=body)
+        assert result.status_code == 503
+    finally:
+        event.remove(OrderEvent, "before_insert", fail_event)
+    assert client.get("/api/cart", headers=cart_headers).json()["total_quantity"] == 1
+    retry = client.post("/api/orders/place", headers=cart_headers, json=body)
+    assert retry.json()["status"] == "PLACED"
+
+
 def test_food_search(client):
 
     response = create_eval_user(
