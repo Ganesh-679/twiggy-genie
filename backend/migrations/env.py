@@ -4,7 +4,13 @@ from alembic import context
 
 from app.database.base import Base
 from app.database.session import build_engine
-from app.models import Restaurant, Dish
+from app.models import (
+    Restaurant,
+    Dish,
+    User,
+    UserProfile,
+    Address,
+)
 
 
 config = context.config

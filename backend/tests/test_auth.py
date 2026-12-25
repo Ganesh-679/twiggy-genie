@@ -1,0 +1,1043 @@
+import secrets
+from uuid import uuid4
+
+import pytest
+
+from fastapi.testclient import TestClient
+from sqlalchemy.orm import Session
+
+from app.main import app
+from app.database.session import get_db, get_engine
+from app.core import rate_limit
+from app.core.rate_limit import RateLimiter
+
+
+@pytest.fixture
+def client(monkeypatch):
+
+    monkeypatch.setattr(
+        rate_limit,
+        "limiter",
+        RateLimiter()
+    )
+
+    monkeypatch.setenv(
+        "JWT_SECRET_KEY",
+        secrets.token_hex(32)
+    )
+
+    connection = get_engine().connect()
+    transaction = connection.begin()
+
+    def override_get_db():
+
+        with Session(
+            bind=connection,
+            join_transaction_mode="create_savepoint"
+        ) as session:
+
+            yield session
+
+    app.dependency_overrides[get_db] = override_get_db
+
+    try:
+
+        with TestClient(app) as test_client:
+            yield test_client
+
+    finally:
+
+        app.dependency_overrides.pop(get_db, None)
+
+        if transaction.is_active:
+            transaction.rollback()
+
+        connection.close()
+def generate_user():
+
+    return {
+        "full_name": "Test User",
+        "email": f"test_{uuid4().hex}@example.com",
+        "password": "Testing@123456"
+    }
+
+
+def register_user(client, user):
+
+    return client.post(
+        "/api/auth/register",
+        json=user
+    )
+
+
+def login_user(client, user):
+
+    return client.post(
+        "/api/auth/login",
+        json={
+            "email": user["email"],
+            "password": user["password"]
+        }
+    )
+
+
+def test_registration(client):
+
+    user = generate_user()
+
+    response = register_user(client, user)
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert data["email"] == user["email"]
+    assert data["full_name"] == user["full_name"]
+    assert data["is_active"] is True
+    assert "id" in data
+
+
+def test_password_not_exposed(client):
+
+    user = generate_user()
+
+    response = register_user(client, user)
+
+    assert response.status_code == 201
+
+    data = response.json()
+
+    assert "password" not in data
+    assert "password_hash" not in data
+
+
+def test_duplicate_registration(client):
+
+    user = generate_user()
+
+    first = register_user(client, user)
+    second = register_user(client, user)
+
+    assert first.status_code == 201
+    assert second.status_code == 409
+
+
+def test_invalid_email(client):
+
+    user = generate_user()
+
+    user["email"] = "invalid-email"
+
+    response = register_user(client, user)
+
+    assert response.status_code == 422
+
+
+def test_short_password(client):
+
+    user = generate_user()
+
+    user["password"] = "123"
+
+    response = register_user(client, user)
+
+    assert response.status_code == 422
+
+
+def test_empty_name(client):
+
+    user = generate_user()
+
+    user["full_name"] = "   "
+
+    response = register_user(client, user)
+
+    assert response.status_code == 422
+
+
+def test_extra_fields_rejected(client):
+
+    user = generate_user()
+
+    user["is_eval_user"] = True
+
+    response = register_user(client, user)
+
+    assert response.status_code == 422
+
+
+def test_successful_login(client):
+
+    user = generate_user()
+
+    assert register_user(client, user).status_code == 201
+
+    response = login_user(client, user)
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert "access_token" in data
+    assert data["token_type"] == "bearer"
+
+
+def test_wrong_password(client):
+
+    user = generate_user()
+
+    assert register_user(client, user).status_code == 201
+
+    user["password"] = "Incorrect@123456"
+
+    response = login_user(client, user)
+
+    assert response.status_code == 401
+
+
+def test_unregistered_user(client):
+
+    user = generate_user()
+
+    response = login_user(client, user)
+
+    assert response.status_code == 401
+
+
+def test_get_current_user(client):
+
+    user = generate_user()
+
+    registration = register_user(client, user)
+
+    assert registration.status_code == 201
+
+    login = login_user(client, user)
+
+    assert login.status_code == 200
+
+    token = login.json()["access_token"]
+
+    response = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": f"Bearer {token}"
+        }
+    )
+
+    assert response.status_code == 200
+
+    assert response.json()["email"] == user["email"]
+
+    assert response.json()["id"] == registration.json()["id"]
+
+
+def test_missing_token(client):
+
+    response = client.get("/api/auth/me")
+
+    assert response.status_code == 401
+
+
+def test_invalid_bearer_token(client):
+
+    response = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": "Bearer invalid-token"
+        }
+    )
+
+    assert response.status_code == 401
+
+
+def test_user_isolation(client):
+
+    user1 = generate_user()
+    user2 = generate_user()
+
+    first = register_user(client, user1)
+    second = register_user(client, user2)
+
+    assert first.status_code == 201
+    assert second.status_code == 201
+
+    login1 = login_user(client, user1)
+    login2 = login_user(client, user2)
+
+    assert login1.status_code == 200
+    assert login2.status_code == 200
+
+    token1 = login1.json()["access_token"]
+    token2 = login2.json()["access_token"]
+
+    profile1 = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": f"Bearer {token1}"
+        }
+    )
+
+    profile2 = client.get(
+        "/api/auth/me",
+        headers={
+            "Authorization": f"Bearer {token2}"
+        }
+    )
+
+    assert profile1.status_code == 200
+    assert profile2.status_code == 200
+
+    assert profile1.json()["email"] == user1["email"]
+    assert profile2.json()["email"] == user2["email"]
+
+    assert profile1.json()["id"] != profile2.json()["id"]
+
+
+def test_case_insensitive_email(client):
+
+    user = generate_user()
+
+    assert register_user(client, user).status_code == 201
+
+    user["email"] = user["email"].upper()
+
+    response = login_user(client, user)
+
+    assert response.status_code == 200
+def authenticated_headers(client):
+
+    user = generate_user()
+
+    registration = register_user(client, user)
+
+    assert registration.status_code == 201
+
+    login = login_user(client, user)
+
+    assert login.status_code == 200
+
+    token = login.json()["access_token"]
+
+    return {
+        "Authorization": f"Bearer {token}"
+    }
+
+
+def sample_profile():
+
+    return {
+        "diet": "veg",
+        "allergens": ["peanut"],
+        "budget": 500
+    }
+
+
+def sample_address():
+
+    return {
+        "address_line": "LB Nagar, Hyderabad",
+        "city": "Hyderabad",
+        "latitude": 17.3457,
+        "longitude": 78.5522
+    }
+
+
+def test_create_profile(client):
+
+    headers = authenticated_headers(client)
+
+    response = client.put(
+        "/api/profile",
+        json=sample_profile(),
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert data["diet"] == "veg"
+    assert data["budget"] == 500
+    assert data["allergens"] == ["peanut"]
+
+
+def test_update_profile(client):
+
+    headers = authenticated_headers(client)
+
+    first = client.put(
+        "/api/profile",
+        json=sample_profile(),
+        headers=headers
+    )
+
+    assert first.status_code == 200
+
+    updated = sample_profile()
+
+    updated["diet"] = "jain"
+    updated["budget"] = 800
+
+    response = client.put(
+        "/api/profile",
+        json=updated,
+        headers=headers
+    )
+
+    assert response.status_code == 200
+    assert response.json()["diet"] == "jain"
+    assert response.json()["budget"] == 800
+
+    saved = client.get(
+        "/api/profile",
+        headers=headers
+    )
+
+    assert saved.status_code == 200
+    assert saved.json()["allergens"] == ["peanut"]
+
+
+def test_invalid_diet(client):
+
+    headers = authenticated_headers(client)
+
+    data = sample_profile()
+    data["diet"] = "invalid"
+
+    response = client.put(
+        "/api/profile",
+        json=data,
+        headers=headers
+    )
+
+    assert response.status_code == 422
+
+
+def test_negative_budget(client):
+
+    headers = authenticated_headers(client)
+
+    data = sample_profile()
+    data["budget"] = -100
+
+    response = client.put(
+        "/api/profile",
+        json=data,
+        headers=headers
+    )
+
+    assert response.status_code == 422
+
+
+def test_invalid_allergen(client):
+
+    headers = authenticated_headers(client)
+
+    data = sample_profile()
+    data["allergens"] = ["unknown_allergen"]
+
+    response = client.put(
+        "/api/profile",
+        json=data,
+        headers=headers
+    )
+
+    assert response.status_code == 422
+
+
+def test_duplicate_allergens(client):
+
+    headers = authenticated_headers(client)
+
+    data = sample_profile()
+    data["allergens"] = ["peanut", "peanut"]
+
+    response = client.put(
+        "/api/profile",
+        json=data,
+        headers=headers
+    )
+
+    assert response.status_code == 200
+    assert response.json()["allergens"] == ["peanut"]
+
+
+def test_profile_requires_login(client):
+
+    response = client.get("/api/profile")
+
+    assert response.status_code == 401
+
+
+def test_profile_isolation(client):
+
+    first = authenticated_headers(client)
+    second = authenticated_headers(client)
+
+    saved = client.put(
+        "/api/profile",
+        json=sample_profile(),
+        headers=first
+    )
+
+    assert saved.status_code == 200
+
+    response = client.get(
+        "/api/profile",
+        headers=second
+    )
+
+    assert response.status_code == 404
+
+
+def test_create_address(client):
+
+    headers = authenticated_headers(client)
+
+    response = client.put(
+        "/api/profile/address",
+        json=sample_address(),
+        headers=headers
+    )
+
+    assert response.status_code == 200
+    assert response.json()["city"] == "Hyderabad"
+    assert response.json()["is_default"] is True
+
+    saved = client.get(
+        "/api/profile/address",
+        headers=headers
+    )
+
+    assert saved.status_code == 200
+    assert saved.json()["id"] == response.json()["id"]
+
+
+def test_invalid_coordinates(client):
+
+    headers = authenticated_headers(client)
+
+    data = sample_address()
+    data["latitude"] = 150
+
+    response = client.put(
+        "/api/profile/address",
+        json=data,
+        headers=headers
+    )
+
+    assert response.status_code == 422
+
+
+def test_address_isolation(client):
+
+    first = authenticated_headers(client)
+    second = authenticated_headers(client)
+
+    saved = client.put(
+        "/api/profile/address",
+        json=sample_address(),
+        headers=first
+    )
+
+    assert saved.status_code == 200
+
+    response = client.get(
+        "/api/profile/address",
+        headers=second
+    )
+
+    assert response.status_code == 404
+
+
+def test_update_address(client):
+
+    headers = authenticated_headers(client)
+
+    first = client.put(
+        "/api/profile/address",
+        json=sample_address(),
+        headers=headers
+    )
+
+    assert first.status_code == 200
+
+    updated = sample_address()
+    updated["address_line"] = "Updated delivery address"
+
+    second = client.put(
+        "/api/profile/address",
+        json=updated,
+        headers=headers
+    )
+
+    assert second.status_code == 200
+    assert first.json()["id"] == second.json()["id"]
+    assert second.json()["address_line"] == updated["address_line"]
+def sample_evaluation_profile():
+
+    return {
+        "diet": "veg",
+        "allergens": ["peanut"],
+        "city": "Hyderabad",
+        "budget": 500
+    }
+
+
+def create_eval_user(client, profile):
+
+    return client.post(
+        "/api/eval/token",
+        json=profile
+    )
+
+
+def eval_headers(response):
+
+    return {
+        "Authorization":
+            f"Bearer {response.json()['token']}"
+    }
+
+
+def test_eval_token_creation(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    assert response.status_code == 200
+
+    data = response.json()
+
+    assert set(data.keys()) == {"token"}
+    assert isinstance(data["token"], str)
+    assert len(data["token"].split(".")) == 3
+    assert response.headers["cache-control"] == "no-store"
+
+
+def test_eval_token_authentication(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    assert response.status_code == 200
+
+    account = client.get(
+        "/api/auth/me",
+        headers=eval_headers(response)
+    )
+
+    assert account.status_code == 200
+
+    assert account.json()["email"] is None
+
+    assert account.json()["is_active"] is True
+
+
+def test_eval_fresh_user(client):
+
+    data = sample_evaluation_profile()
+
+    first = create_eval_user(client, data)
+    second = create_eval_user(client, data)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    account1 = client.get(
+        "/api/auth/me",
+        headers=eval_headers(first)
+    )
+
+    account2 = client.get(
+        "/api/auth/me",
+        headers=eval_headers(second)
+    )
+
+    assert account1.status_code == 200
+    assert account2.status_code == 200
+
+    assert (
+        account1.json()["id"]
+        != account2.json()["id"]
+    )
+
+
+@pytest.mark.parametrize(
+    "diet",
+    ["veg", "nonveg", "jain", "eggetarian"]
+)
+def test_eval_all_diets(client, diet):
+
+    data = sample_evaluation_profile()
+    data["diet"] = diet
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 200
+
+    profile = client.get(
+        "/api/profile",
+        headers=eval_headers(response)
+    )
+
+    assert profile.status_code == 200
+    assert profile.json()["diet"] == diet
+
+
+@pytest.mark.parametrize(
+    "city",
+    [
+        "Hyderabad",
+        "Mumbai",
+        "Bengaluru",
+        "Delhi",
+        "Chennai",
+        "Pune"
+    ]
+)
+def test_eval_all_cities(client, city):
+
+    data = sample_evaluation_profile()
+    data["city"] = city
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 200
+
+    address = client.get(
+        "/api/profile/address",
+        headers=eval_headers(response)
+    )
+
+    assert address.status_code == 200
+
+    result = address.json()
+
+    assert result["city"] == city
+    assert result["is_default"] is True
+    assert -90 <= result["latitude"] <= 90
+    assert -180 <= result["longitude"] <= 180
+
+
+def test_eval_allergens(client):
+
+    data = sample_evaluation_profile()
+
+    data["allergens"] = [
+        "peanut",
+        "dairy",
+        "gluten"
+    ]
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 200
+
+    profile = client.get(
+        "/api/profile",
+        headers=eval_headers(response)
+    )
+
+    assert profile.status_code == 200
+
+    assert set(profile.json()["allergens"]) == {
+        "peanut",
+        "dairy",
+        "gluten"
+    }
+
+
+def test_eval_budget(client):
+
+    data = sample_evaluation_profile()
+    data["budget"] = 250
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 200
+
+    profile = client.get(
+        "/api/profile",
+        headers=eval_headers(response)
+    )
+
+    assert profile.status_code == 200
+    assert profile.json()["budget"] == 250
+
+
+def test_eval_default_budget(client):
+
+    data = sample_evaluation_profile()
+
+    del data["budget"]
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 200
+
+    profile = client.get(
+        "/api/profile",
+        headers=eval_headers(response)
+    )
+
+    assert profile.status_code == 200
+    assert profile.json()["budget"] == 500
+
+
+def test_eval_invalid_city(client):
+
+    data = sample_evaluation_profile()
+    data["city"] = "UnknownCity"
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 422
+
+
+def test_eval_invalid_diet(client):
+
+    data = sample_evaluation_profile()
+    data["diet"] = "invalid"
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 422
+
+
+def test_eval_negative_budget(client):
+
+    data = sample_evaluation_profile()
+    data["budget"] = -100
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 422
+
+
+def test_eval_invalid_allergen(client):
+
+    data = sample_evaluation_profile()
+    data["allergens"] = ["unknown"]
+
+    response = create_eval_user(client, data)
+
+    assert response.status_code == 422
+
+
+def test_eval_user_isolation(client):
+
+    first_data = sample_evaluation_profile()
+    second_data = sample_evaluation_profile()
+
+    second_data["diet"] = "jain"
+    second_data["budget"] = 900
+    second_data["allergens"] = ["dairy"]
+
+    first = create_eval_user(client, first_data)
+    second = create_eval_user(client, second_data)
+
+    assert first.status_code == 200
+    assert second.status_code == 200
+
+    first_profile = client.get(
+        "/api/profile",
+        headers=eval_headers(first)
+    )
+
+    second_profile = client.get(
+        "/api/profile",
+        headers=eval_headers(second)
+    )
+
+    assert first_profile.status_code == 200
+    assert second_profile.status_code == 200
+
+    assert first_profile.json()["diet"] == "veg"
+    assert second_profile.json()["diet"] == "jain"
+
+    assert first_profile.json()["budget"] == 500
+    assert second_profile.json()["budget"] == 900
+
+    assert first_profile.json()["allergens"] == ["peanut"]
+    assert second_profile.json()["allergens"] == ["dairy"]
+
+    assert (
+        first_profile.json()["user_id"]
+        != second_profile.json()["user_id"]
+    )
+def test_successful_logout(client):
+
+    headers = authenticated_headers(client)
+
+    response = client.post(
+        "/api/auth/logout",
+        headers=headers
+    )
+
+    assert response.status_code == 200
+
+    assert response.json()["message"] == (
+        "Logged out successfully"
+    )
+
+
+def test_revoked_token_rejected(client):
+
+    headers = authenticated_headers(client)
+
+    before = client.get(
+        "/api/auth/me",
+        headers=headers
+    )
+
+    assert before.status_code == 200
+
+    logout = client.post(
+        "/api/auth/logout",
+        headers=headers
+    )
+
+    assert logout.status_code == 200
+
+    after = client.get(
+        "/api/auth/me",
+        headers=headers
+    )
+
+    assert after.status_code == 401
+
+
+def test_logout_without_token(client):
+
+    response = client.post(
+        "/api/auth/logout"
+    )
+
+    assert response.status_code == 401
+
+
+def test_logout_invalid_token(client):
+
+    response = client.post(
+        "/api/auth/logout",
+        headers={
+            "Authorization": "Bearer invalid-token"
+        }
+    )
+
+    assert response.status_code == 401
+
+
+def test_repeated_logout(client):
+
+    headers = authenticated_headers(client)
+
+    first = client.post(
+        "/api/auth/logout",
+        headers=headers
+    )
+
+    second = client.post(
+        "/api/auth/logout",
+        headers=headers
+    )
+
+    assert first.status_code == 200
+    assert second.status_code == 401
+
+
+def test_logout_preserves_other_sessions(client):
+
+    user = generate_user()
+
+    registration = register_user(client, user)
+
+    assert registration.status_code == 201
+
+    login1 = login_user(client, user)
+    login2 = login_user(client, user)
+
+    assert login1.status_code == 200
+    assert login2.status_code == 200
+
+    headers1 = {
+        "Authorization":
+            f"Bearer {login1.json()['access_token']}"
+    }
+
+    headers2 = {
+        "Authorization":
+            f"Bearer {login2.json()['access_token']}"
+    }
+
+    logout = client.post(
+        "/api/auth/logout",
+        headers=headers1
+    )
+
+    assert logout.status_code == 200
+
+    first_session = client.get(
+        "/api/auth/me",
+        headers=headers1
+    )
+
+    second_session = client.get(
+        "/api/auth/me",
+        headers=headers2
+    )
+
+    assert first_session.status_code == 401
+    assert second_session.status_code == 200
+
+
+def test_logout_blocks_profile_access(client):
+
+    headers = authenticated_headers(client)
+
+    logout = client.post(
+        "/api/auth/logout",
+        headers=headers
+    )
+
+    assert logout.status_code == 200
+
+    response = client.put(
+        "/api/profile",
+        json=sample_profile(),
+        headers=headers
+    )
+
+    assert response.status_code == 401
+
+
+def test_eval_token_logout(client):
+
+    response = create_eval_user(
+        client,
+        sample_evaluation_profile()
+    )
+
+    assert response.status_code == 200
+
+    headers = eval_headers(response)
+
+    logout = client.post(
+        "/api/auth/logout",
+        headers=headers
+    )
+
+    assert logout.status_code == 200
+
+    account = client.get(
+        "/api/auth/me",
+        headers=headers
+    )
+
+    assert account.status_code == 401
