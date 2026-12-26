@@ -24,16 +24,21 @@ def now():
     return datetime.now(UTC)
 
 
-def remember(user_id, reply):
-    if not isinstance(reply.data, Matches) or not reply.data.restaurants:
+def remember(user_id, reply, advice=None, previous=None):
+    if not isinstance(reply.data, Matches):
         return
     page = reply.data
+    if advice:
+        page.portions = advice["portions"]
     ids = [r.restaurant_id for r in page.restaurants[:3]]
     issued = now()
     reply.context_token = jwt.encode({
         "iss": ISSUER, "aud": AUDIENCE, "sub": str(user_id),
         "iat": issued, "exp": issued + TTL, "type": "browse",
-        "ids": ids, "filters": reply.arguments,
+        **({"advice": advice} if advice else {}),
+        **({"previous_filters": previous} if previous is not None else {}),
+        "dish_query": page.dish_query,
+        "search_page": True, "ids": ids, "filters": reply.arguments,
         "next": page.offset + len(ids), "total": page.total,
     }, get_secret_key(), algorithm=ALGORITHM)
 
@@ -58,6 +63,15 @@ def restore(user_id, token):
 
 def follow_up(message, state):
     text = " ".join(message.casefold().split()).strip(" .!?")
+    budget = re.fullmatch(
+        r"(?:(?:ok|okay)[, ]+)?(?:my |change (?:my |the )?)?budget"
+        r"(?: is| to)?\s*:?\s*(?:₹|rs\.?|inr)?\s*([1-9][0-9]{0,5})(?: rupees)?", text
+    )
+    if budget:
+        if not state or not state.get("search_page") or "version" in state:
+            return Plan("clarify", {"question": "What should I search for with that budget?"}, 0, 0)
+        args = {**state["filters"], "max_price": int(budget[1]), "offset": 0}
+        return Plan("search_restaurants", args, 0, 0)
     position = POSITION.fullmatch(text)
     more = text in {"more", "show more", "show me more", "next", "next page", "more options"}
     if not position and not more:
@@ -83,19 +97,34 @@ def follow_up(message, state):
 def browse(db, user_id, plan, state, token):
     reply = run_read(db, user_id, plan)
     if isinstance(reply.data, Matches):
-        remember(user_id, reply)
+        previous = None
+        if state and state.get("search_page"):
+            previous = state["filters"] if state["ids"] else state.get("previous_filters")
+        advice = (state or {}).get("advice") if plan.arguments.get("offset") else None
+        remember(user_id, reply, advice, previous)
     elif isinstance(reply.data, MenuResult):
         menu = reply.data
         if state and menu.restaurant_id in state["ids"]:
+            menu.portions = state.get("advice", {}).get("portions", 1)
             filters = Search.model_validate(state["filters"])
             # A nonvegetarian profile can still request a vegetarian-only search.
             menu.dishes = [
                 dish for dish in menu.dishes
                 if (not filters.veg_only or dish.veg_type == "veg")
+                and (not filters.nonveg_only or dish.veg_type == "nonveg")
                 and (filters.max_price is None or dish.price <= filters.max_price)
                 and (filters.max_eta is None or dish.eta_minutes <= filters.max_eta)
                 and filters.min_spice <= dish.spice_level <= filters.max_spice
             ]
+            keyword = (filters.query or "").strip().casefold()
+            if keyword and (state.get("dish_query") or
+                            (keyword not in menu.restaurant_name.casefold()
+                             and keyword not in menu.cuisine.casefold())):
+                menu.dishes = [dish for dish in menu.dishes if keyword in dish.dish_name.casefold()]
+            if filters.fastest_first:
+                menu.dishes.sort(key=lambda dish: (dish.eta_minutes, dish.price))
+            elif filters.cheapest_first:
+                menu.dishes.sort(key=lambda dish: (dish.price, dish.eta_minutes))
             menu.total_dishes = len(menu.dishes)
             reply.reply = describe(menu)
             reply.context_token = token

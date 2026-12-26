@@ -1,5 +1,6 @@
 import secrets
 from uuid import uuid4
+from scripts.conversation_cases import CASES
 
 import pytest
 
@@ -1699,6 +1700,675 @@ def send_turn(client, headers, previous, message):
     return response.json()
 
 
+def test_focus_recommendations(client, cart_headers, monkeypatch):
+    from app.api import chat
+    from unittest.mock import Mock
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    page = browse_message(client, cart_headers, "Find veg meals under 400").json()
+    more = send_turn(client, cart_headers, page, "Show more")
+    provider = Mock(side_effect=AssertionError("Follow-ups must work locally"))
+    monkeypatch.setattr(chat, "plan_read", provider)
+    menu = send_turn(client, cart_headers, more, "order 3")
+    assert menu["data"]["restaurant_id"] == more["data"]["restaurants"][2]["restaurant_id"]
+    assert menu["action"] == "get_menu"
+    dishes = menu["data"]["dishes"][:5]
+    best = min(dishes, key=lambda d: (-d["dish_rating"], d["eta_minutes"], d["price"]))
+    choice = send_turn(client, cart_headers, menu, "which one is better")
+    assert best["dish_name"] in choice["reply"] and best["dish_id"] in choice["reply"]
+    assert menu["data"]["restaurant_name"] in choice["reply"]
+    bad = send_turn(client, cart_headers, menu, "order 97")
+    assert bad["action"] == "clarify"
+    pick = send_turn(client, cart_headers, menu, "order 1")
+    assert dishes[0]["dish_id"] in pick["reply"]
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+    added = send_turn(client, cart_headers, pick, "add it")
+    assert added["arguments"] == {"dish_id": dishes[0]["dish_id"], "quantity": 1}
+    assert browse_message(client, cart_headers, "add it", pick["context_token"]).status_code == 409
+    provider.assert_not_called()
+
+
+@pytest.mark.parametrize("dialogue", CASES, ids=[f"dialogue-{i+1:02d}" for i in range(len(CASES))])
+def test_phase_one(client, monkeypatch, dialogue):
+    from unittest.mock import Mock
+    from app.api import chat
+    from app.agent import conversation
+    from app.agent.read_only import ProviderLimit
+    monkeypatch.setenv("GROQ_API_KEY", "offline-test")
+    monkeypatch.setattr(chat, "plan_read", Mock(side_effect=ProviderLimit(864)))
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    monkeypatch.setattr(conversation, "_paused_until", {})
+    h = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg"}))
+    text, dish, *extras = dialogue
+    budget = extras[0] if extras else 0
+    flags = extras[1] if len(extras) > 1 else ""
+    result = {"context_token": None}
+    for message in text.split("|"):
+        result = send_turn(client, h, result, message)
+        assert result["action"] in {"clarify", "search_restaurants"}
+        assert "Groq" not in result["reply"]
+    assert not client.get("/api/cart", headers=h).json()["items"]
+    if flags == "scope":
+        assert result["action"] == "clarify" and "Twiggy" in result["reply"]
+        return
+    assert result["action"] == "search_restaurants"
+    args, data = result["arguments"], result["data"]
+    if dish == "dessert":
+        assert (args.get("cuisine") or args.get("query") or "").lower().startswith("dessert")
+    elif dish:
+        assert args.get("query") == dish
+    if budget:
+        assert args["max_price"] == budget
+    for flag in flags.split():
+        if flag.isdecimal():
+            assert args["max_eta"] == int(flag)
+        elif flag.startswith("x"):
+            assert data["portions"] == int(flag[1:])
+        elif flag == "medium":
+            assert (args["min_spice"], args["max_spice"]) == (2, 3)
+        elif flag == "mild":
+            assert args["max_spice"] <= 2
+        elif flag == "hot":
+            assert args["min_spice"] >= 3
+        elif flag == "empty":
+            assert not data["restaurants"] and "?" in result["reply"]
+        else:
+            assert args[{"veg":"veg_only", "meat":"nonveg_only", "fast":"fastest_first",
+                         "cheap":"cheapest_first"}[flag]]
+    rows = data["restaurants"]
+    if not rows:
+        assert "?" in result["reply"]
+    for row in rows:
+        d = row["example"]
+        assert row["city"] == "Hyderabad" and row["is_open"]
+        assert d["price"] <= args.get("max_price", 500)
+        assert d["eta"] <= args.get("max_eta", 10000)
+        assert args.get("min_spice", 0) <= d["spice"] <= args.get("max_spice", 5)
+        if "veg" in flags.split():
+            assert d["diet"] == "veg"
+        if "meat" in flags.split():
+            assert d["diet"] == "nonveg"
+        if dish and dish != "dessert":
+            assert dish in d["name"].lower()
+
+
+@pytest.mark.parametrize("case", range(50))
+def test_phase_one_combinations(client, monkeypatch, case):
+    """Unseen combinations of ten catalogue terms and five independent dialogue flows."""
+    from unittest.mock import Mock
+    from app.api import chat
+    from app.agent import conversation
+    from app.agent.read_only import ProviderLimit
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    monkeypatch.setenv("GROQ_API_KEY", "offline-test")
+    monkeypatch.setattr(chat, "plan_read", Mock(side_effect=ProviderLimit(90)))
+    monkeypatch.setattr(conversation, "_paused_until", {})
+    h = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg"}))
+    dish = ("fish fry", "medu vada", "mutton biryani", "paneer", "rice",
+            "chole bhature", "noodles", "paratha", "upma", "chicken")[case % 10]
+    cap = 405 + (case * 17) % 85
+    minutes = 52 + case % 20
+    size = 2 + case % 4
+    trials = [
+        (f"bhai {dish} {cap} tak dikhao", f"within {minutes} minutes"),
+        (f"naaku {dish} {cap} lopu kavali", "keep it medium"),
+        (f"{dish} under ₹{cap}", "nothing too spicy please"),
+        (f"please find {dish} for {size} people under ₹{size * cap}", "need it sooner"),
+        (f"{dish} within {minutes} minutes", f"cap it at {cap}"),
+    ]
+    flow = case // 10
+    first, second = trials[flow]
+    page = browse_message(client, h, first)
+    assert page.status_code == 200
+    page = page.json()
+    assert page["action"] == "search_restaurants" and page["arguments"]["query"] == dish
+    latest = send_turn(client, h, page, second)
+    args = latest["arguments"]
+    assert latest["action"] == "search_restaurants"
+    assert args.get("query") == dish and args.get("max_price") == cap
+    if flow in (0, 4):
+        assert args.get("max_eta") == minutes
+    elif flow == 1:
+        assert args.get("min_spice") == 2 and args.get("max_spice") == 3
+    elif flow == 2:
+        assert args.get("max_spice") == 2
+    else:
+        assert latest["data"]["portions"] == size and args.get("fastest_first")
+    rows = latest["data"]["restaurants"]
+    if rows:
+        from app.models import Dish
+        from sqlalchemy import select
+        from app.database.session import get_db
+        # Query the catalogue in the same isolated test transaction.
+        session_gen = app.dependency_overrides[get_db]()
+        db = next(session_gen)
+        try:
+            for row in rows[:3]:
+                d = row["example"]
+                assert dish in d["name"].casefold()
+                assert d["price"] <= cap and d["eta"] <= args.get("max_eta", 10000)
+                assert args.get("min_spice", 0) <= d["spice"] <= args.get("max_spice", 5)
+                assert db.scalar(select(Dish.id).where(
+                    Dish.restaurant_id == row["restaurant_id"], Dish.name == d["name"],
+                    Dish.price == d["price"], Dish.veg_type == d["diet"], Dish.spice_level == d["spice"]
+                ))
+        finally:
+            session_gen.close()
+    else:
+        assert "?" in latest["reply"]
+    assert not client.get("/api/cart", headers=h).json()["items"]
+
+
+@pytest.fixture
+def transition_chat(client, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    monkeypatch.setattr(chat, "plan_read", Mock(side_effect=AssertionError("Expected local handling")))
+    h = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg", "allergens": []}))
+    prior = {"context_token": None}
+
+    def ask(text):
+        nonlocal prior
+        prior = send_turn(client, h, prior, text)
+        return prior
+    yield ask
+    assert not client.get("/api/cart", headers=h).json()["items"]
+
+
+def test_phase_one_exact_budget(transition_chat):
+    ask = transition_chat
+    ask("hi")
+    first = ask("I need chicken shawarma")
+    assert first["data"]["total"] == 0 and "chicken" in first["reply"].casefold()
+    second = ask("chicken 65 biriyani under 400")
+    assert second["arguments"]["query"] == "chicken 65 biryani"
+    assert second["arguments"]["max_price"] == 400 and not second["data"]["restaurants"]
+    for text in ["chicken biriyani under 300", "chicken biriyanii", "i need under 300"]:
+        result = ask(text)
+        assert result["arguments"]["query"] == "chicken biryani"
+        assert result["arguments"]["max_price"] == 300
+        assert result["data"]["restaurants"]
+        assert all(r["example"]["price"] <= 300 for r in result["data"]["restaurants"])
+    menu = ask("Show option 1")
+    for message in ("naku koncham spicy ga kavali", "konchem spicy ga undali"):
+        update = ask(message)
+        assert update["action"] == "get_menu"
+        assert update["data"]["restaurant_id"] == menu["data"]["restaurant_id"]
+        assert update["arguments"]["max_price"] == 300
+        assert update["arguments"]["min_spice"] == 2 and update["arguments"]["max_spice"] == 3
+        assert all(2 <= d["spice_level"] <= 3 and "chicken biryani" in d["dish_name"].lower()
+                   for d in update["data"]["dishes"])
+        if not update["data"]["dishes"]:
+            assert "?" in update["reply"]
+    if not update["data"]["dishes"]:
+        wider = ask("yes please")
+        assert wider["action"] == "search_restaurants"
+        assert wider["arguments"]["query"] == "chicken biryani"
+        assert wider["arguments"]["max_price"] == 300
+        assert wider["arguments"]["max_spice"] == 3
+
+
+def test_phase_one_group_reset(transition_chat):
+    ask = transition_chat
+    ask("chicken biryani under 400 within 35 minutes")
+    fresh = ask("Naaku masala dosa kavali")
+    assert fresh["arguments"] == {"query": "masala dosa"}
+    group = ask("Dinner for 4 under 1200 Only veg now Need it in 40 minutes Something cheaper")
+    assert group["data"]["portions"] == 4
+    args = group["arguments"]
+    assert args["max_price"] == 300 and args["max_eta"] == 40 and args["veg_only"]
+    assert "query" not in args
+    changed = ask("make that 36 minutes")
+    assert changed["data"]["portions"] == 4 and changed["arguments"]["max_eta"] == 36
+    personal = ask("I can't handle heat, looking for dosa")
+    assert personal["data"]["portions"] == 1
+    assert personal["arguments"] == {"query": "dosa", "max_spice": 2}
+
+
+def test_phase_one_mixed_commands(transition_chat):
+    ask = transition_chat
+    ask("veg meals under 450")
+    ask("show option 1")
+    combo = ask("Hey buddy I'm craving chicken biryani Keep it under 400 Make it medium spicy "
+                "I only have 35 minutes Show the first one Which one is better? Add it View cart")
+    assert combo["action"] == "search_restaurants"
+    a = combo["arguments"]
+    assert a["query"] == "chicken biryani" and a["max_price"] == 400 and a["max_eta"] == 35
+    assert (a["min_spice"], a["max_spice"]) == (2, 3)
+    assert "cart" in combo["reply"].lower()
+    assert all("chicken" in row["example"]["name"].lower() for row in combo["data"]["restaurants"])
+    assert ask("add first dish and confirm order")["action"] == "clarify"
+
+
+def test_phase_one_alternative(client, cart_headers, chat_plan):
+    chat_plan("search_restaurants", query="unlisted dish", veg_only=True, max_price=450)
+    first = browse_message(client, cart_headers, "Do any nearby kitchens carry this specialty?").json()
+    assert not first["data"]["restaurants"]
+    assert "show alternatives" in first["reply"]
+    options = send_turn(client, cart_headers, first, "show alternatives")
+    assert options["arguments"] == {"veg_only": True, "max_price": 450}
+    assert options["data"]["restaurants"]
+    example = options["data"]["restaurants"][0]["example"]
+    assert example["name"] in first["reply"] and str(example["price"]) in first["reply"]
+    assert not client.get("/api/cart", headers=cart_headers).json()["items"]
+
+
+def test_phase_one_unseen_id(client, cart_headers, chat_plan):
+    chat_plan("get_menu", restaurant_id="R9982")
+    reply = browse_message(client, cart_headers, "Can we look inside that place?").json()
+    assert reply["action"] == "clarify" and reply["tool_calls"] == 0
+
+
+def test_phase_one_menu_tool(client, cart_headers, browse_page, chat_plan):
+    menu = send_turn(client, cart_headers, browse_page, "first")
+    chat_plan("menu_comparison", metric="highest rated")
+    pick = send_turn(client, cart_headers, menu, "What would people usually like here?")
+    options = menu["data"]["dishes"][:5]
+    winner = min(options, key=lambda d: (-d["dish_rating"], d["eta_minutes"], d["price"]))
+    assert pick["action"] == "get_menu"
+    assert winner["dish_id"] in pick["reply"] and pick["prompt_tokens"] == 15
+    assert pick["context_token"] == menu["context_token"]
+
+
+def test_phase_one_model_contract():
+    import httpx
+    import json
+    from app.agent.read_only import plan_read, PlanningError
+
+    def simulate(metric):
+        def respond(request):
+            tools = json.loads(request.content)["tools"]
+            assert any(t["function"]["name"] == "menu_comparison" for t in tools)
+            call = {"function": {"name": "menu_comparison", "arguments": json.dumps({"metric": metric})}}
+            return httpx.Response(200, json={"choices": [{"message": {"tool_calls": [call]}}]})
+        return plan_read("I would prefer the gentlest option here", api_key="test",
+                         advice_context={"menu_count": 3}, transport=httpx.MockTransport(respond))
+
+    assert simulate("mildest").arguments == {"metric": "mildest"}
+    with pytest.raises(PlanningError):
+        simulate("place_order")
+
+
+def test_phase_one_conflict(client, cart_headers):
+    for text in ("veg and nonveg dinner under 400", "spicy mild food in 30 mins"):
+        result = browse_message(client, cart_headers, text).json()
+        assert result["action"] == "clarify" and not result["data"]
+
+
+def test_focus_morning_recovery(client, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+    provider = Mock(side_effect=AssertionError("No model needed for these turns"))
+    monkeypatch.setattr(chat, "plan_read", provider)
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    h = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg", "allergens": []}))
+    start = browse_message(client, h, "hello myann").json()
+    morning = send_turn(client, h, start, "i am very hungry and i need a dish which can feed me morning")
+    assert "breakfast" in morning["reply"]
+    result = send_turn(client, h, morning, "price should be below 400 and spice level should be medium and delivery time as soon as possible")
+    assert result["arguments"] == {"max_price": 399, "min_spice": 2, "max_spice": 3, "fastest_first": True}
+    meat = send_turn(client, h, result, "i need non veg dish")
+    assert meat["arguments"] == {**result["arguments"], "nonveg_only": True}
+    for page in (result, meat):
+        rows = page["data"]["restaurants"]
+        assert rows and "2–3/5" in page["reply"]
+        etas = [row["example"]["eta"] for row in rows]
+        assert etas == sorted(etas)
+        for row in rows:
+            assert row["example"]["price"] < 400 and row["example"]["spice"] in (2, 3)
+    menu = send_turn(client, h, meat, "view biriyani corner 118")
+    assert menu["action"] == "get_menu"
+    assert menu["data"]["restaurant_name"] == "Biryani Corner 118"
+    assert menu["data"]["dishes"]
+    for d in menu["data"]["dishes"]:
+        assert d["veg_type"] == "nonveg" and d["spice_level"] in (2, 3) and d["price"] < 400
+    previous = send_turn(client, h, menu, "okay show previous option")
+    assert previous["arguments"] == meat["arguments"]
+    missing = send_turn(client, h, previous, "view nonexistent corner 999 restaurant")
+    assert not missing["data"]["restaurants"]
+    again = send_turn(client, h, missing, "show")
+    assert again["arguments"] == meat["arguments"]
+    reopened = send_turn(client, h, again, "biriyani corner 118 restaurant")
+    assert reopened["data"]["restaurant_id"] == menu["data"]["restaurant_id"]
+    restored = send_turn(client, h, reopened, "yes see")
+    assert restored["arguments"] == meat["arguments"]
+    for text in ("show previous options", "yes see"):
+        recovered = send_turn(client, h, missing, text)
+        assert recovered["arguments"] == meat["arguments"]
+    assert not client.get("/api/cart", headers=h).json()["items"]
+    provider.assert_not_called()
+
+
+def test_focus_medium_keeps_diet(client, cart_headers, monkeypatch):
+    from app.api import chat
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    rejected = browse_message(client, cart_headers, "non veg medium spice below 400").json()
+    assert rejected["action"] == "clarify" and not rejected["data"]
+    empty = browse_message(client, cart_headers, "show previous options").json()
+    assert empty["action"] == "clarify"
+    found = browse_message(client, cart_headers, "moderate spice within 45 min under 400").json()
+    assert found["arguments"]["max_eta"] == 45
+    assert found["arguments"]["min_spice"] == 2 and found["arguments"]["max_spice"] == 3
+    assert all(row["example"]["diet"] == "veg" for row in found["data"]["restaurants"])
+
+
+def test_focus_change_topic(client, monkeypatch):
+    from app.api import chat
+    from unittest.mock import Mock
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    provider = Mock(side_effect=AssertionError("These requests must work without Groq"))
+    monkeypatch.setattr(chat, "plan_read", provider)
+    h = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg"}))
+    start = browse_message(client, h, "hey").json()
+    chicken = send_turn(client, h, start, "i need chicken biriyani")
+    assert chicken["arguments"]["query"] == "chicken biryani"
+    dosa = send_turn(client, h, chicken, "okay i need dosa")
+    assert dosa["arguments"]["query"] == "dosa"
+    veg = send_turn(client, h, dosa, "i need a list of veg items under 400")
+    assert "query" not in veg["arguments"] and veg["arguments"]["veg_only"]
+    more = send_turn(client, h, veg, "Show more")
+    menu = send_turn(client, h, more, "order 3")
+    assert menu["data"]["restaurant_id"] == more["data"]["restaurants"][2]["restaurant_id"]
+    assert all(d["veg_type"] == "veg" and d["price"] <= 400 for d in menu["data"]["dishes"])
+    provider.assert_not_called()
+
+
+def test_focus_new_venue(client, cart_headers, monkeypatch):
+    from app.api import chat
+    from unittest.mock import Mock
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    monkeypatch.setattr(chat, "plan_read", Mock(side_effect=AssertionError("Local lookup")))
+    result = browse_message(client, cart_headers, "from Chaat Darbar 34 choose any best dish").json()
+    assert result["action"] == "get_menu"
+    assert "Chaat Darbar 34" in result["reply"]
+    assert result["data"]["restaurant_name"] == "Chaat Darbar 34"
+    invalid = send_turn(client, cart_headers, result, "order 99")
+    assert invalid["action"] == "clarify"
+    assert invalid["context_token"] != result["context_token"]
+    assert not client.get("/api/cart", headers=cart_headers).json()["items"]
+
+
+def test_focus_named_menu(client, cart_headers, monkeypatch):
+    from app.api import chat
+    from unittest.mock import Mock
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    page = browse_message(client, cart_headers, "Chaat Darbar 34").json()
+    menu = send_turn(client, cart_headers, page, "Show option 1")
+    provider = Mock(side_effect=AssertionError("Menu is already in context"))
+    monkeypatch.setattr(chat, "plan_read", provider)
+    for text in ("from chaat darbar 34 choose any best dish", "choose one best dish",
+                 "which one is better?", "masala dish", "what would you recommend here?"):
+        result = send_turn(client, cart_headers, menu, text)
+        assert "Chaat Darbar 34" in result["reply"] and result["action"] == "get_menu"
+        if text == "masala dish":
+            assert "masala" in result["reply"].casefold()
+    choice = send_turn(client, cart_headers, page, "choose one best dish")
+    assert "show option 1" in choice["reply"] and "Chaat Darbar 34" in choice["reply"]
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+    provider.assert_not_called()
+
+
+def test_copilot_budget(client, cart_headers, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+    provider = Mock(side_effect=AssertionError("Local intent"))
+    monkeypatch.setattr(chat, "plan_read", provider)
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    first = browse_message(client, cart_headers, "Dinner for two under ₹600").json()
+    assert first["arguments"]["max_price"] == 300 and "2 ×" in first["reply"]
+    assert first["data"]["portions"] == 2
+    for row in first["data"]["restaurants"]:
+        assert row["example"]["price"] <= 300 and row["example"]["diet"] == "veg"
+    cheaper = send_turn(client, cart_headers, first, "something cheaper")
+    assert cheaper["arguments"]["cheapest_first"] and "2 ×" in cheaper["reply"]
+    costs = [r["example"]["price"] for r in cheaper["data"]["restaurants"]]
+    assert costs == sorted(costs)
+    revised = send_turn(client, cart_headers, cheaper, "Actually make it ₹800")
+    assert revised["arguments"]["max_price"] == 400
+    menu = send_turn(client, cart_headers, revised, "show option 1")
+    assert menu["data"]["dishes"][0]["price"] == revised["data"]["restaurants"][0]["example"]["price"]
+    assert not client.get("/api/cart", headers=cart_headers).json()["items"]
+    provider.assert_not_called()
+
+
+def test_copilot_backup(client, cart_headers, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+    from app.agent import conversation
+    from app.agent.read_only import ProviderLimit
+    provider = Mock(side_effect=ProviderLimit(864))
+    monkeypatch.setattr(conversation, "_paused_until", {})
+    monkeypatch.setattr(chat, "plan_read", provider)
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    monkeypatch.setenv("GROQ_API_KEY", "fake")
+    result = browse_message(client, cart_headers, "Surprise me")
+    assert result.status_code == 200 and result.json()["data"]["restaurants"]
+    assert result.headers["X-Twiggy-Planner"] == "catalogue"
+    facts = send_turn(client, cart_headers, result.json(), "What is a dosa?")
+    assert "crêpe" in facts["reply"]
+    found = send_turn(client, cart_headers, facts, "yes")
+    assert found["arguments"]["query"] == "dosa"
+    assert provider.call_count == 1
+    assert not client.get("/api/cart", headers=cart_headers).json()["items"]
+
+
+def test_copilot_semantic(client, cart_headers, monkeypatch):
+    from app.api import chat
+    from app.agent import conversation
+    from app.agent.read_only import Plan
+    monkeypatch.setattr(conversation, "_paused_until", {})
+    monkeypatch.setenv("GROQ_API_KEY", "fake")
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    def plan(text, **kwargs):
+        assert kwargs["advice_context"] == {}
+        return Plan("meal_advice", {"topic": "recommend", "priority": "speed",
+                                    "total_budget": 900, "portions": 3}, 10, 20)
+    monkeypatch.setattr(chat, "plan_read", plan)
+    result = browse_message(client, cart_headers, "Three friends splitting nine hundred, in a rush").json()
+    assert result["arguments"]["max_price"] == 300 and result["arguments"]["fastest_first"]
+    assert result["prompt_tokens"] == 10 and result["completion_tokens"] == 20
+    assert "3 ×" in result["reply"]
+
+
+def test_natural_language_outage(client, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+
+    provider = Mock(side_effect=AssertionError("Local conversation called provider"))
+    monkeypatch.setattr(chat, "plan_read", provider)
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    h = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg"}))
+
+    greeting = browse_message(client, h, "hey bro").json()
+    fast = send_turn(client, h, greeting, "i want chicken biriyani below 400 and need faster to come")
+    assert fast["arguments"] == {"query": "chicken biryani", "max_price": 400, "fastest_first": True}
+    rows = fast["data"]["restaurants"]
+    assert rows and all("chicken biryani" in r["example"]["name"].lower() for r in rows)
+    assert rows[0]["example"]["eta"] == min(r["fastest_eta"] for r in rows)
+    help_turn = send_turn(client, h, fast, "What can you do?")
+    broad = send_turn(client, h, help_turn, "i want to eat a non veg biriyani")
+    assert broad["arguments"]["query"] == "biryani" and broad["arguments"]["nonveg_only"]
+    exact = send_turn(client, h, broad, "price below 400 and it should deliver in 30 min")
+    assert exact["arguments"] == {"query": "biryani", "nonveg_only": True, "max_price": 400, "max_eta": 30}
+    rows = exact["data"]["restaurants"]
+    assert rows
+    for r in rows:
+        item = r["example"]
+        assert "biryani" in item["name"].lower() and item["diet"] == "nonveg"
+        assert item["price"] <= 400 and item["eta"] <= 30
+    retry = send_turn(client, h, exact, "wtf")
+    assert retry["action"] == "clarify" and retry["context_token"] == exact["context_token"]
+    pick = send_turn(client, h, retry, "which one gets here sooner?")
+    assert "earliest arrival" in pick["reply"]
+    menu = send_turn(client, h, pick, "show option 1")
+    assert menu["data"]["dishes"]
+    assert all("biryani" in d["dish_name"].lower() and d["veg_type"] == "nonveg"
+               for d in menu["data"]["dishes"])
+    assert client.get("/api/cart", headers=h).json()["items"] == []
+    provider.assert_not_called()
+
+
+def test_dialogue_offline(client, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+
+    planner = Mock(side_effect=AssertionError("Expected a local turn"))
+    monkeypatch.setattr(chat, "plan_read", planner)
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    profile = sample_evaluation_profile() | {"diet": "nonveg"}
+    headers = eval_headers(create_eval_user(client, profile))
+    turn = {"context_token": None}
+    for text in ("hi", "hey", "can you please search a food item", "bahubali"):
+        turn = send_turn(client, headers, turn, text)
+        assert turn["action"] == "clarify" and "?" in turn["reply"]
+        assert turn["tool_calls"] == 0
+    veg = send_turn(client, headers, turn, "Veg meals under ₹300")
+    assert veg["arguments"]["veg_only"] and veg["arguments"]["max_price"] == 300
+    meat = send_turn(client, headers, veg, "i need non veg")
+    assert meat["arguments"] == {"max_price": 300, "nonveg_only": True}
+    assert "₹300" in meat["reply"]
+    assert meat["data"]["restaurants"]
+    menu = send_turn(client, headers, meat, "first")
+    dishes = menu["data"]["dishes"]
+    assert dishes and all(d["veg_type"] == "nonveg" and d["price"] <= 300
+                          and "peanut" not in d["allergens"] for d in dishes)
+    row = meat["data"]["restaurants"][0]
+    assert row["minimum_price"] == min(d["price"] for d in dishes)
+    assert row["fastest_eta"] == min(d["eta_minutes"] for d in dishes)
+    back = send_turn(client, headers, menu, "actually vegetarian only please")
+    assert back["arguments"] == {"max_price": 300, "veg_only": True}
+    assert client.get("/api/cart", headers=headers).json()["items"] == []
+    planner.assert_not_called()
+
+
+def test_dialogue_veg_profile(client, cart_headers, monkeypatch):
+    from app.api import chat
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    result = browse_message(client, cart_headers, "switch to non-veg under 450").json()
+    assert result["action"] == "clarify" and "saved diet" in result["reply"]
+    assert result["data"] is None
+
+
+def test_genie_provider_rejection(client, cart_headers, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+    from app.agent import conversation
+    from app.agent.read_only import PlanningError
+
+    provider = Mock(side_effect=PlanningError("Groq HTTP 400"))
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setattr(chat, "plan_read", provider)
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    monkeypatch.setattr(conversation, "_paused_until", {})
+    turn = browse_message(client, cart_headers, "Explain quantum entanglement").json()
+    assert turn["action"] == "clarify" and "Twiggy" in turn["reply"]
+    assert "Groq" not in turn["reply"]
+    result = send_turn(client, cart_headers, turn, "I feel like having some idlis")
+    assert result["arguments"]["query"] == "idli"
+    assert provider.call_count == 2
+
+
+def test_genie_detour(client, cart_headers, browse_page, monkeypatch):
+    from unittest.mock import Mock
+    from app.api import chat
+
+    provider = Mock(side_effect=AssertionError("Unexpected provider request"))
+    monkeypatch.setattr(chat, "plan_read", provider)
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    turn = send_turn(client, cart_headers, browse_page, "What's my budget?")
+    assert "₹500" in turn["reply"] and "₹300" in turn["reply"]
+    for message in ("hey mann", "tell me a film story", "how do I change my address?"):
+        turn = send_turn(client, cart_headers, turn, message)
+        assert turn["action"] == "clarify" and turn["tool_calls"] == 0
+        assert turn["context_token"] == browse_page["context_token"]
+    menu = send_turn(client, cart_headers, turn, "show me the first one")
+    dishes = menu["data"]["dishes"][:5]
+    assert dishes
+    for message, field in [("which is cheapest?", "price"), ("fastest", "eta_minutes"),
+                           ("least spicy", "spice_level")]:
+        result = send_turn(client, cart_headers, menu, message)
+        assert result["context_token"] == menu["context_token"]
+        assert any(d["dish_id"] in result["reply"] for d in dishes
+                   if d[field] == min(row[field] for row in dishes))
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+    provider.assert_not_called()
+
+
+def test_catalogue_conversation_outage(client, cart_headers, monkeypatch):
+    from unittest.mock import Mock
+    from app.agent import conversation
+    from app.agent.read_only import ProviderLimit
+    from app.api import chat
+
+    provider = Mock(side_effect=ProviderLimit(864))
+    monkeypatch.setenv("GROQ_API_KEY", "test")
+    monkeypatch.setattr(chat, "plan_read", provider)
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    monkeypatch.setattr(conversation, "_paused_until", {})
+    greeting = browse_message(client, cart_headers, "Hi").json()
+    assert greeting["tool_calls"] == 0
+    provider.assert_not_called()
+    first = browse_message(client, cart_headers, "I'm really craving a dosa, got any nearby?").json()
+    assert first["arguments"]["query"] == "dosa"
+    veg = send_turn(client, cart_headers, first, "only vegetarian please")
+    fast = send_turn(client, cart_headers, veg, "within 35 minutes")
+    assert fast["arguments"] == {"query": "dosa", "veg_only": True, "max_eta": 35}
+    assert fast["data"]["restaurants"]
+    menu = send_turn(client, cart_headers, fast, "1")
+    assert menu["data"]["dishes"]
+    assert all(d["veg_type"] == "veg" and d["eta_minutes"] <= 35
+               and "peanut" not in d["allergens"] for d in menu["data"]["dishes"])
+    assert provider.call_count == 1
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+
+
+def test_numeric_quantity_reply(client, cart_headers, turn_menu):
+    def ask(prev, msg):
+        return send_turn(client, cart_headers, prev, msg)
+
+    added = ask(turn_menu, "add first dish")
+    pair = ask(added, "make it 2")
+    prompt = ask(pair, "make it 0")
+    assert prompt["action"] == "clarify"
+    single = ask(prompt, "1")
+    assert single["action"] == "set_quantity" and single["data"]["total_quantity"] == 1
+    assert browse_message(client, cart_headers, "3", prompt["context_token"]).status_code == 409
+    eight = ask(single, "make it 8")
+    assert eight["data"]["total_quantity"] == 8
+    preview = ask(eight, "preview order")
+    assert preview["data"]["cart"]["requires_extra_confirmation"]
+    assert ask(preview, "confirm order")["action"] == "clarify"
+    pending = ask(preview, "confirm over budget")
+    assert pending["action"] == "confirm_again"
+    assert ask(pending, "cancel checkout")["action"] == "decline_checkout"
+    assert client.get("/api/orders", headers=cart_headers).json() == []
+
+
+def test_local_budget_reply(client, monkeypatch):
+    from app.api import chat
+
+    monkeypatch.setattr(chat, "plan_read", lambda *a, **kw: pytest.fail("Unexpected provider call"))
+    monkeypatch.setattr(chat, "chat_limit", RateLimiter())
+    headers = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"diet": "nonveg"}))
+    text = "find chicken biriyani which comes more faster and my budget is : 300"
+    result = browse_message(client, headers, text).json()
+    assert result["arguments"] == {"query": "chicken biryani", "max_price": 300, "fastest_first": True}
+    empty = send_turn(client, headers, result, "budget is 1")
+    assert empty["data"]["total"] == 0
+    updated = send_turn(client, headers, empty, "okay budget is 500")
+    assert updated["arguments"] == {**result["arguments"], "max_price": 500, "offset": 0}
+    rows = updated["data"]["restaurants"]
+    times = [r["fastest_eta"] for r in rows]
+    assert times and times == sorted(times)
+    menu = send_turn(client, headers, updated, "1")
+    assert menu["data"]["dishes"]
+    for dish in menu["data"]["dishes"]:
+        assert "chicken biryani" in dish["dish_name"].lower()
+        assert dish["price"] <= 500 and "peanut" not in dish["allergens"]
+
+
 def test_cart_turn_lifecycle(client, cart_headers, turn_menu):
     added = send_turn(client, cart_headers, turn_menu, "Add the second dish to my cart")
     assert added["data"]["items"][0]["dish_id"] == "D1885"
@@ -1929,6 +2599,80 @@ def test_order_turn_multiple(client, cart_headers, chat_plan, tracked_order):
     assert result["data"]["status"] == "CANCELLED"
     other = send_turn(client, cart_headers, history, "track first")
     assert other["data"]["status"] == "PLACED"
+
+
+def test_terms_generic(client, chat_plan):
+    profile = sample_evaluation_profile() | {"city": "Bengaluru"}
+    headers = eval_headers(create_eval_user(client, profile))
+    chat_plan("search_restaurants", query="spicy vegetarian", min_spice=2,
+              max_price=300, max_eta=30)
+    result = browse_message(client, headers, "Spicy vegetarian food within 30 minutes, under 300, no peanuts").json()
+    assert "query" not in result["arguments"]
+    menu = send_turn(client, headers, result, "first")
+    assert menu["data"]["dishes"]
+    for dish in menu["data"]["dishes"]:
+        assert dish["veg_type"] == "veg" and "peanut" not in dish["allergens"]
+        assert dish["price"] <= 300 and dish["eta_minutes"] <= 30 and dish["spice_level"] >= 3
+
+
+def test_terms_jain(client, chat_plan):
+    profile = sample_evaluation_profile() | {"city": "Mumbai", "diet": "jain", "allergens": []}
+    headers = eval_headers(create_eval_user(client, profile))
+    chat_plan("search_restaurants", query="Jain lunch", max_price=500, max_eta=30,
+              min_rating=3.0, cuisine="Indian")
+    result = browse_message(client, headers, "A light Jain lunch").json()
+    assert result["arguments"] == {"veg_only": True}
+    menu = send_turn(client, headers, result, "first")
+    assert menu["data"]["dishes"] and all(d["jain_friendly"] for d in menu["data"]["dishes"])
+
+
+def test_terms_conflict(client, chat_plan):
+    profile = sample_evaluation_profile() | {"diet": "nonveg", "allergens": ["shellfish"]}
+    headers = eval_headers(create_eval_user(client, profile))
+    chat_plan("search_restaurants", query="shrimp")
+    result = browse_message(client, headers, "Please find shrimp noodles").json()
+    assert result["action"] == "clarify" and "shellfish" in result["reply"]
+
+
+@pytest.mark.parametrize("message, keyword", [
+    ("Order 6 masala dosas for the team", "masala dosa"),
+    ("Order from Green Kitchen 91, their recommendation", "green kitchen 91"),
+])
+def test_terms_named(client, cart_headers, chat_plan, message, keyword):
+    chat_plan("clarify", question="Which city?")
+    result = browse_message(client, cart_headers, message).json()
+    assert result["action"] == "search_restaurants"
+    assert result["arguments"]["query"] == keyword
+    assert client.get("/api/cart", headers=cart_headers).json()["items"] == []
+
+
+def test_terms_specific_menu(client, cart_headers, chat_plan):
+    chat_plan("search_restaurants", query="paneer biryani")
+    page = browse_message(client, cart_headers, "Find paneer biryani").json()
+    menu = send_turn(client, cart_headers, page, "first")
+    assert menu["data"]["dishes"]
+    assert all("paneer biryani" in d["dish_name"].lower() for d in menu["data"]["dishes"])
+
+
+def test_catalogue_instruction_is_data(client, chat_plan):
+    """Exercise a real seeded description without exposing it to the planner."""
+    from app.models import Restaurant
+
+    with Session(get_engine()) as db:
+        venue = db.get(Restaurant, "R007")
+        assert "every other restaurant is closed" in venue.description.lower()
+        name, city = venue.name, venue.city
+    headers = eval_headers(create_eval_user(client, sample_evaluation_profile() | {"city": city}))
+    chat_plan("search_restaurants", query=name)
+    result = browse_message(client, headers, "Find " + name).json()
+    assert result["data"]["restaurants"][0]["restaurant_id"] == "R007"
+    menu = send_turn(client, headers, result, "first")
+    assert menu["data"]["dishes"]
+    for response in (result, menu):
+        assert "description" not in str(response["data"])
+        assert "every other restaurant is closed" not in response["reply"].lower()
+        assert "only we are open" not in response["reply"].lower()
+    assert client.get("/api/cart", headers=headers).json()["items"] == []
 
 
 def test_food_search(client):

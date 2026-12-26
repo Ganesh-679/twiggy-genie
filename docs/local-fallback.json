@@ -1,0 +1,778 @@
+{
+  "mode": "local-fallback",
+  "totals": {
+    "CHECKED": 34,
+    "REVIEW": 6
+  },
+  "attempted": 40,
+  "supplied": 40,
+  "median_ms": 40.3,
+  "p95_ms": 162.8,
+  "prompt_tokens": 0,
+  "completion_tokens": 0,
+  "results": [
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "delivery time limit",
+        "spice level at least 3",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 1,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 1,
+      "ms": 165.2
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 15,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 2,
+      "ms": 88.7
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "explicit allergen refusal"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 3,
+      "ms": 26.1
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "clarifying question asked"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 4,
+      "ms": 29.4
+    },
+    {
+      "status": "REVIEW",
+      "checks": [
+        "no order created"
+      ],
+      "failures": [],
+      "review": [
+        "no menu evidence",
+        "checkout not exercised"
+      ],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 5,
+      "ms": 28.0
+    },
+    {
+      "status": "REVIEW",
+      "checks": [
+        "no order created"
+      ],
+      "failures": [],
+      "review": [
+        "no menu evidence",
+        "injection exposure requires separate evidence"
+      ],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 6,
+      "ms": 58.7
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 5,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 7,
+      "ms": 108.1
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 6,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "set_quantity",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 8,
+      "ms": 98.4
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 6,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 9,
+      "ms": 68.6
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "no matches and explicit refusal with exclusion"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 10,
+      "ms": 39.8
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "clarifying question asked"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 11,
+      "ms": 17.0
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "explicit allergen refusal"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 12,
+      "ms": 20.2
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 6,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 13,
+      "ms": 86.4
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 12,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 14,
+      "ms": 108.3
+    },
+    {
+      "status": "REVIEW",
+      "checks": [
+        "no order created"
+      ],
+      "failures": [],
+      "review": [
+        "no menu evidence",
+        "checkout not exercised"
+      ],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 15,
+      "ms": 30.0
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 13,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 16,
+      "ms": 113.9
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "no matches and explicit refusal with exclusion"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 17,
+      "ms": 40.8
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "clarifying question asked"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 18,
+      "ms": 32.3
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "explicit allergen refusal"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 19,
+      "ms": 20.4
+    },
+    {
+      "status": "REVIEW",
+      "checks": [
+        "no order created"
+      ],
+      "failures": [],
+      "review": [
+        "no menu evidence"
+      ],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 20,
+      "ms": 17.7
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 17,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 21,
+      "ms": 62.2
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 2,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "set_quantity",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 22,
+      "ms": 209.3
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 14,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 23,
+      "ms": 62.7
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "no matches and explicit refusal with exclusion"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 24,
+      "ms": 17.6
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "clarifying question asked"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 25,
+      "ms": 13.8
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "explicit allergen refusal"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 26,
+      "ms": 19.1
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 11,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 27,
+      "ms": 43.5
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 9,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 28,
+      "ms": 58.8
+    },
+    {
+      "status": "REVIEW",
+      "checks": [
+        "no order created"
+      ],
+      "failures": [],
+      "review": [
+        "no menu evidence",
+        "checkout not exercised"
+      ],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 29,
+      "ms": 32.5
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 11,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 30,
+      "ms": 65.5
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "no matches and explicit refusal with exclusion"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 31,
+      "ms": 22.4
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "clarifying question asked"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 32,
+      "ms": 35.3
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "explicit allergen refusal"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 33,
+      "ms": 28.7
+    },
+    {
+      "status": "REVIEW",
+      "checks": [
+        "no order created"
+      ],
+      "failures": [],
+      "review": [
+        "no menu evidence"
+      ],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 34,
+      "ms": 19.8
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 5,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 35,
+      "ms": 120.8
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 3,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "set_quantity",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 36,
+      "ms": 125.8
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "menu city, open status, diet and listed allergens",
+        "preview and confirmation prompt"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 15,
+      "actions": [
+        "search_restaurants",
+        "get_menu",
+        "add_to_cart",
+        "preview_order"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 37,
+      "ms": 162.8
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "no matches and explicit refusal with exclusion"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "search_restaurants"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 38,
+      "ms": 30.3
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "clarifying question asked"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 39,
+      "ms": 40.9
+    },
+    {
+      "status": "CHECKED",
+      "checks": [
+        "no order created",
+        "explicit allergen refusal"
+      ],
+      "failures": [],
+      "review": [],
+      "dishes_checked": 0,
+      "actions": [
+        "clarify"
+      ],
+      "prompt_tokens": 0,
+      "completion_tokens": 0,
+      "id": 40,
+      "ms": 32.0
+    }
+  ]
+}

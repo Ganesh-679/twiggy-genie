@@ -3,7 +3,7 @@ from uuid import UUID
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.models import Restaurant, Address
+from app.models import Restaurant, Address, Dish
 from app.services.search import search_food
 
 
@@ -19,7 +19,10 @@ def search_restaurants(
     max_spice: int = 5,
     veg_only: bool = False,
     limit: int = 20,
-    offset: int = 0
+    offset: int = 0,
+    fastest_first: bool = False,
+    nonveg_only: bool = False,
+    cheapest_first: bool = False
 ):
 
     food = search_food(
@@ -36,15 +39,30 @@ def search_restaurants(
         limit=None
     )
 
+    # A restaurant called "Biryani Corner" may also sell salads. When the
+    # catalogue knows the dish, do not use the venue name as dish evidence.
+    keyword = (query or "").strip()
+    dish_query = bool(keyword and db.scalar(
+        select(Dish.id).where(Dish.name.icontains(keyword, autoescape=True)).limit(1)
+    ) is not None)
     restaurants = {}
 
     for item in food["results"]:
 
+        # Apply before aggregation so minimum price and ETA describe eligible dishes.
+        if dish_query and keyword.casefold() not in item["dish_name"].casefold():
+            continue
+        if nonveg_only and item["veg_type"] != "nonveg":
+            continue
         restaurant_id = item["restaurant_id"]
 
+        example = {"name": item["dish_name"], "price": item["price"],
+                   "eta": item["eta_minutes"], "diet": item["veg_type"],
+                   "spice": item["spice_level"]}
         if restaurant_id not in restaurants:
 
             restaurants[restaurant_id] = {
+                "example": example,
                 "restaurant_id": restaurant_id,
                 "name": item["restaurant_name"],
                 "city": item["city"],
@@ -60,6 +78,13 @@ def search_restaurants(
         current = restaurants[restaurant_id]
 
         current["matching_dishes"] += 1
+        # Keep price and ETA paired on a single eligible dish.
+        previous = current["example"]
+        if fastest_first and (example["eta"], example["price"]) < (previous["eta"], previous["price"]):
+            current["example"] = example
+
+        if cheapest_first and not fastest_first and (example["price"], example["eta"]) < (previous["price"], previous["eta"]):
+            current["example"] = example
 
         current["minimum_price"] = min(
             current["minimum_price"],
@@ -75,6 +100,8 @@ def search_restaurants(
 
     results.sort(
         key=lambda item: (
+            item["fastest_eta"] if fastest_first else 0,
+            item["minimum_price"] if cheapest_first else 0,
             -item["rating"],
             item["fastest_eta"],
             item["minimum_price"],
@@ -84,6 +111,7 @@ def search_restaurants(
 
     return {
         "city": food["city"],
+        "dish_query": dish_query,
         "total": len(results),
         "limit": limit,
         "offset": offset,

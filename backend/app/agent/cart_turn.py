@@ -13,6 +13,7 @@ from app.schemas.cart import CartView
 from app.schemas.mcp_tools import MenuResult
 from app.services import cart, restaurant
 
+GROUP = re.compile(r"add ([0-9]+) portions? of (d[0-9]+)")
 ADD = re.compile(
     r"add (?:the )?(?:dish )?#?(first|second|third|fourth|fifth|[0-9]{1,2}|d[0-9]+)"
     r"(?: dish| one| item)?(?: to (?:my |the )?cart)?"
@@ -75,7 +76,9 @@ def _eligible(db, user_id, state, restaurant_id):
     options = {k: filters[k] for k in ("max_price", "max_eta", "min_spice", "max_spice")
                if filters.get(k) is not None}
     menu = restaurant.get_menu(db, user_id, restaurant_id, **options)
-    return [d for d in menu["dishes"] if not filters.get("veg_only") or d["veg_type"] == "veg"]
+    return [d for d in menu["dishes"]
+            if (not filters.get("veg_only") or d["veg_type"] == "veg")
+            and (not filters.get("nonveg_only") or d["veg_type"] == "nonveg")]
 
 
 def _target(view, ref, focus):
@@ -90,10 +93,20 @@ def _target(view, ref, focus):
 def cart_turn(db, user_id, message, state, token):
     text = " ".join(message.casefold().replace("’", "'").split()).strip(" .!?")
     text = text.removeprefix("please ").removesuffix(" please")
+    # Only a signed quantity prompt can turn a bare number into a cart edit.
+    if state and state.get("pending_quantity"):
+        state = dict(state)
+        target = state.pop("pending_quantity")
+        if re.fullmatch(r"[0-9]{1,3}", text) or text in NUMBERS:
+            text = f"make {target.lower()} {text}"
+        token = _context(user_id, state, state["version"], state.get("focus"))
     if text in TOTAL:
         view = cart.view_cart(db, user_id)
         return remember_choices(db, user_id, _reply("view_cart", view, None, {}, 1), state)
 
+    group = GROUP.fullmatch(text)
+    if group:
+        text = "add " + group[2]
     add, change, remove, swap = [pattern.fullmatch(text) for pattern in (ADD, SET, REMOVE, SWAP)]
     if not any((add, change, remove, swap)):
         return None
@@ -123,8 +136,14 @@ def cart_turn(db, user_id, message, state, token):
         dishes = _eligible(db, user_id, state, state["restaurant"])
         if not any(d["dish_id"] == dish_id and d["price"] == price for d in dishes):
             raise HTTPException(409, "Dish or price changed. Reopen the menu.")
-        view = cart.edit_cart(db, user_id, "add", dish_id, 1)
-        action, focus, args, calls = "add_to_cart", dish_id, {"dish_id": dish_id, "quantity": 1}, 2
+        qty = 1
+        if group:
+            advice = state.get("advice", {})
+            qty = advice.get("portions", 1)
+            if qty < 2 or group[1] != str(qty) or price * qty > advice.get("budget", 0):
+                return ask("Choose the group size and budget first, then reopen the menu.")
+        view = cart.edit_cart(db, user_id, "add", dish_id, qty)
+        action, focus, args, calls = "add_to_cart", dish_id, {"dish_id": dish_id, "quantity": qty}, 2
     else:
         current = cart.view_cart(db, user_id)
         ref = (change or remove or swap)[1]
@@ -137,7 +156,9 @@ def cart_turn(db, user_id, message, state, token):
         if change:
             qty = int(change[2]) if change[2].isdigit() else NUMBERS[change[2]]
             if not 1 <= qty <= 100:
-                return ask("How many portions, from 1 to 100?", 1)
+                token = _context(user_id, {**state, "pending_quantity": dish_id},
+                                 current.version, dish_id)
+                return ask(f"How many portions of {line.dish_name}? Reply with 1 to 100.", 1)
             view = cart.edit_cart(db, user_id, "set", dish_id, qty)
             args["quantity"] = qty
             action, focus = "set_quantity", dish_id

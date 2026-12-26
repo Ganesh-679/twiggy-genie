@@ -23,10 +23,13 @@ class Filters(Empty):
 
 
 class Search(Filters):
+    cheapest_first: bool = False
+    fastest_first: bool = False
     query: Text | None = None
     cuisine: Text | None = None
     min_rating: Rating = 0
     veg_only: bool = False
+    nonveg_only: bool = False
     limit: int = Field(20, ge=1, le=100)
     offset: int = Field(0, ge=0)
 
@@ -47,7 +50,16 @@ class RestaurantInfo(BaseModel):
     is_open: bool
 
 
+class DishExample(BaseModel):
+    name: str
+    price: int
+    eta: int
+    diet: str
+    spice: int
+
+
 class Match(RestaurantInfo):
+    example: DishExample | None = None
     name: str
     distance_km: float
     minimum_price: int
@@ -56,6 +68,8 @@ class Match(RestaurantInfo):
 
 
 class Matches(BaseModel):
+    portions: int = 1
+    dish_query: bool = False
     city: str
     total: int
     limit: int
@@ -78,6 +92,8 @@ class MenuItem(BaseModel):
 
 
 class MenuResult(RestaurantInfo):
+    portions: int = Field(1, ge=1, le=100)
+    pick_id: str | None = None
     restaurant_name: str
     total_dishes: int
     dishes: list[MenuItem]
